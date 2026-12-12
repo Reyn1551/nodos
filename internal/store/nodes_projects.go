@@ -1,0 +1,784 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/reynboo/nodos/internal/crypto"
+	"github.com/reynboo/nodos/internal/protocol"
+)
+
+func (s *Store) GetNode(ctx context.Context, id string) (*VPSNode, error) {
+	var n VPSNode
+	var specRaw, metricsRaw, procRaw, sysRaw, cronRaw string
+	var lastSeen sql.NullTime
+
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, hostname, agent_version, spec_json, status, docker_status, systemd_status,
+		        latest_metrics_json, processes_json, systemd_json, cron_json, last_seen_at, created_at,
+		        (SELECT COUNT(*) FROM containers c WHERE c.node_id = vps_nodes.id)
+		 FROM vps_nodes WHERE id = ?`, id,
+	).Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &specRaw, &n.Status, &n.DockerStatus, &n.SystemdStatus,
+		&metricsRaw, &procRaw, &sysRaw, &cronRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt)
+	if err != nil {
+		return nil, err
+	}
+	if lastSeen.Valid {
+		t := lastSeen.Time
+		n.LastSeenAt = &t
+	}
+	_ = json.Unmarshal([]byte(specRaw), &n.Spec)
+	if metricsRaw != "" && metricsRaw != "{}" {
+		var hm protocol.HostMetrics
+		if json.Unmarshal([]byte(metricsRaw), &hm) == nil {
+			n.LatestMetrics = &hm
+		}
+	}
+	_ = json.Unmarshal([]byte(procRaw), &n.Processes)
+	_ = json.Unmarshal([]byte(sysRaw), &n.SystemdUnits)
+	_ = json.Unmarshal([]byte(cronRaw), &n.CronJobs)
+	return &n, nil
+}
+
+func (s *Store) ListNodes(ctx context.Context) ([]VPSNode, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, hostname, agent_version, spec_json, status, docker_status, systemd_status,
+		        latest_metrics_json, last_seen_at, created_at,
+		        (SELECT COUNT(*) FROM containers c WHERE c.node_id = vps_nodes.id)
+		 FROM vps_nodes ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]VPSNode, 0)
+	for rows.Next() {
+		var n VPSNode
+		var specRaw, metricsRaw string
+		var lastSeen sql.NullTime
+		if err := rows.Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &specRaw, &n.Status, &n.DockerStatus, &n.SystemdStatus,
+			&metricsRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt); err != nil {
+			return nil, err
+		}
+		if lastSeen.Valid {
+			t := lastSeen.Time
+			n.LastSeenAt = &t
+		}
+		_ = json.Unmarshal([]byte(specRaw), &n.Spec)
+		if metricsRaw != "" && metricsRaw != "{}" {
+			var hm protocol.HostMetrics
+			if json.Unmarshal([]byte(metricsRaw), &hm) == nil {
+				n.LatestMetrics = &hm
+			}
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteNode(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM vps_nodes WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) MarkNodeOffline(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE vps_nodes SET status = 'offline' WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) UpdateHeartbeat(ctx context.Context, nodeID string, hb protocol.HeartbeatPayload) error {
+	now := time.Now().UTC()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE vps_nodes SET hostname = ?, agent_version = ?, spec_json = ?, docker_status = ?, systemd_status = ?, status = 'online', last_seen_at = ? WHERE id = ?`,
+		hb.Hostname, hb.AgentVersion, mustJSON(hb.Spec), hb.DockerStatus, hb.SystemdStatus, now, nodeID,
+	)
+	return err
+}
+
+func (s *Store) SaveMetricsBatch(ctx context.Context, nodeID string, batch protocol.MetricsBatchPayload) error {
+	now := time.Now().UTC()
+	if batch.Host.Time.IsZero() {
+		batch.Host.Time = now
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE vps_nodes SET status = 'online', latest_metrics_json = ?, processes_json = ?, systemd_json = ?, cron_json = ?, last_seen_at = ? WHERE id = ?`,
+		mustJSON(batch.Host), mustJSON(batch.Processes), mustJSON(batch.Systemd), mustJSON(batch.CronJobs), now, nodeID,
+	); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO node_metrics (node_id, time, cpu_pct, mem_used_bytes, mem_total_bytes, disk_used_pct, net_rx_bps, net_tx_bps, load_1m) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		nodeID, batch.Host.Time, batch.Host.CPUPct, batch.Host.MemUsedBytes, batch.Host.MemTotalBytes, batch.Host.DiskUsedPct, batch.Host.NetRxBps, batch.Host.NetTxBps, batch.Host.Load1m,
+	); err != nil {
+		return err
+	}
+
+	// Build project matching index from registered projects' containers list.
+	projectMap := map[string]string{}
+	pRows, err := tx.QueryContext(ctx, `SELECT id, containers_json FROM projects`)
+	if err == nil {
+		for pRows.Next() {
+			var pid, cJSON string
+			if pRows.Scan(&pid, &cJSON) == nil {
+				var names []string
+				_ = json.Unmarshal([]byte(cJSON), &names)
+				for _, cname := range names {
+					projectMap[strings.TrimPrefix(cname, "/")] = pid
+				}
+			}
+		}
+		pRows.Close()
+	}
+
+	// Replace snapshot containers for this node cleanly.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM containers WHERE node_id = ?`, nodeID); err != nil {
+		return err
+	}
+	for _, c := range batch.Containers {
+		cleanName := strings.TrimPrefix(c.Name, "/")
+		pid := projectMap[cleanName]
+		if pid == "" && c.Labels != nil {
+			if p, ok := c.Labels["nodos.project"]; ok {
+				pid = p
+			}
+		}
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO containers (id, node_id, container_id, name, image, state, status, ports, cpu_pct, mem_used_mb, mem_limit_mb, net_rx_bps, net_tx_bps, restarts, project_id, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			uuid.NewString(), nodeID, c.ID, cleanName, c.Image, c.State, c.Status, c.Ports, c.CPUPct, c.MemUsedMB, c.MemLimit, c.NetRxBps, c.NetTxBps, c.Restarts, pid, now,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) GetNodeMetrics(ctx context.Context, nodeID string, since time.Time, limit int) ([]NodeMetricPoint, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 240
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT time, node_id, cpu_pct, mem_used_bytes, mem_total_bytes, disk_used_pct, net_rx_bps, net_tx_bps, load_1m
+		 FROM node_metrics WHERE node_id = ? AND time >= ? ORDER BY time ASC LIMIT ?`,
+		nodeID, since, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]NodeMetricPoint, 0)
+	for rows.Next() {
+		var pt NodeMetricPoint
+		if err := rows.Scan(&pt.Time, &pt.NodeID, &pt.CPUPct, &pt.MemUsedBytes, &pt.MemTotal, &pt.DiskUsedPct, &pt.NetRxBps, &pt.NetTxBps, &pt.Load1m); err != nil {
+			return nil, err
+		}
+		out = append(out, pt)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListContainers(ctx context.Context, nodeID string) ([]ContainerRecord, error) {
+	q := `SELECT c.id, c.node_id, COALESCE(n.name, ''), c.container_id, c.name, c.image, c.state, c.status, c.ports,
+	             c.cpu_pct, c.mem_used_mb, c.mem_limit_mb, c.net_rx_bps, c.net_tx_bps, c.restarts, c.project_id, c.updated_at
+	      FROM containers c LEFT JOIN vps_nodes n ON n.id = c.node_id`
+	var rows *sql.Rows
+	var err error
+	if nodeID != "" {
+		rows, err = s.db.QueryContext(ctx, q+` WHERE c.node_id = ? ORDER BY c.name ASC`, nodeID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, q+` ORDER BY c.updated_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ContainerRecord, 0)
+	for rows.Next() {
+		var c ContainerRecord
+		if err := rows.Scan(&c.ID, &c.NodeID, &c.NodeName, &c.ContainerID, &c.Name, &c.Image, &c.State, &c.Status, &c.Ports,
+			&c.CPUPct, &c.MemUsedMB, &c.MemLimitMB, &c.NetRxBps, &c.NetTxBps, &c.Restarts, &c.ProjectID, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+type CreateProjectInput struct {
+	Slug         string
+	Name         string
+	Owner        string
+	RepoURL      string
+	Branch       string
+	Environment  string
+	NodeIDs      []string
+	Containers   []string
+	SystemdUnits []string
+	ComposePath  string
+}
+
+func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (*Project, string, error) {
+	if strings.TrimSpace(in.Name) == "" {
+		return nil, "", errors.New("project name is required")
+	}
+	slug := strings.TrimSpace(in.Slug)
+	if slug == "" {
+		slug = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(in.Name), " ", "-"))
+	}
+	if in.Environment == "" {
+		in.Environment = "production"
+	}
+	if in.Branch == "" {
+		in.Branch = "main"
+	}
+	if in.Owner == "" {
+		in.Owner = "owner"
+	}
+	rawKey, err := crypto.GenerateToken("ndk_live_", 20)
+	if err != nil {
+		return nil, "", err
+	}
+	prefix := rawKey[:16] + "..."
+	id := "prj_" + uuid.NewString()[:10]
+	now := time.Now().UTC()
+
+	manifest := protocol.NodosManifest{
+		Schema: "https://nodos.domain/schemas/nodos.v1.json",
+		Project: protocol.ManifestProject{
+			ID:         id,
+			Name:       in.Name,
+			Owner:      in.Owner,
+			Repository: in.RepoURL,
+		},
+		Environments: map[string]protocol.ManifestEnvEntry{
+			in.Environment: {
+				VPSNodes:     in.NodeIDs,
+				Runtime:      "docker-compose",
+				ComposePath:  in.ComposePath,
+				Containers:   in.Containers,
+				SystemdUnits: in.SystemdUnits,
+			},
+		},
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO projects (id, slug, name, owner, repo_url, branch, active_commit, environment, node_ids_json, containers_json, systemd_units_json, compose_path, manifest_json, ingest_key_hash, ingest_key_prefix, compliance_status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Stale', ?)`,
+		id, slug, in.Name, in.Owner, in.RepoURL, in.Branch, "init", in.Environment,
+		mustJSON(in.NodeIDs), mustJSON(in.Containers), mustJSON(in.SystemdUnits), in.ComposePath,
+		mustJSON(manifest), crypto.HashToken(rawKey), prefix, now,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	p, err := s.GetProject(ctx, id)
+	return p, rawKey, err
+}
+
+func (s *Store) GetProject(ctx context.Context, id string) (*Project, error) {
+	var p Project
+	var nodeJSON, contJSON, sysJSON, manJSON string
+	var lastHB sql.NullTime
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, slug, name, owner, repo_url, branch, active_commit, environment, node_ids_json, containers_json, systemd_units_json, compose_path, manifest_json, ingest_key_prefix, compliance_status, last_heartbeat_at, created_at
+		 FROM projects WHERE id = ? OR slug = ?`, id, id,
+	).Scan(&p.ID, &p.Slug, &p.Name, &p.Owner, &p.RepoURL, &p.Branch, &p.ActiveCommit, &p.Environment, &nodeJSON, &contJSON, &sysJSON, &p.ComposePath, &manJSON, &p.IngestKeyPrefix, &p.ComplianceStatus, &lastHB, &p.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if lastHB.Valid {
+		t := lastHB.Time
+		p.LastHeartbeatAt = &t
+	}
+	_ = json.Unmarshal([]byte(nodeJSON), &p.NodeIDs)
+	_ = json.Unmarshal([]byte(contJSON), &p.Containers)
+	_ = json.Unmarshal([]byte(sysJSON), &p.SystemdUnits)
+	if manJSON != "" && manJSON != "{}" {
+		var m protocol.NodosManifest
+		if json.Unmarshal([]byte(manJSON), &m) == nil {
+			p.Manifest = &m
+		}
+	}
+	return &p, nil
+}
+
+func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, slug, name, owner, repo_url, branch, active_commit, environment, node_ids_json, containers_json, systemd_units_json, compose_path, manifest_json, ingest_key_prefix, compliance_status, last_heartbeat_at, created_at
+		 FROM projects ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Project, 0)
+	for rows.Next() {
+		var p Project
+		var nodeJSON, contJSON, sysJSON, manJSON string
+		var lastHB sql.NullTime
+		if err := rows.Scan(&p.ID, &p.Slug, &p.Name, &p.Owner, &p.RepoURL, &p.Branch, &p.ActiveCommit, &p.Environment, &nodeJSON, &contJSON, &sysJSON, &p.ComposePath, &manJSON, &p.IngestKeyPrefix, &p.ComplianceStatus, &lastHB, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		if lastHB.Valid {
+			t := lastHB.Time
+			p.LastHeartbeatAt = &t
+		}
+		_ = json.Unmarshal([]byte(nodeJSON), &p.NodeIDs)
+		_ = json.Unmarshal([]byte(contJSON), &p.Containers)
+		_ = json.Unmarshal([]byte(sysJSON), &p.SystemdUnits)
+		if manJSON != "" && manJSON != "{}" {
+			var m protocol.NodosManifest
+			if json.Unmarshal([]byte(manJSON), &m) == nil {
+				p.Manifest = &m
+			}
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteProject(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) SyncProjectManifest(ctx context.Context, id string, m protocol.NodosManifest) (*Project, error) {
+	if m.Project.Name == "" || len(m.Environments) == 0 {
+		return nil, errors.New("nodos.json requires project.name and at least one environment")
+	}
+	envName := "production"
+	entry, ok := m.Environments[envName]
+	if !ok {
+		for k, v := range m.Environments {
+			envName = k
+			entry = v
+			break
+		}
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE projects SET name = ?, owner = ?, repo_url = ?, environment = ?, node_ids_json = ?, containers_json = ?, systemd_units_json = ?, compose_path = ?, manifest_json = ? WHERE id = ?`,
+		m.Project.Name, m.Project.Owner, m.Project.Repository, envName,
+		mustJSON(entry.VPSNodes), mustJSON(entry.Containers), mustJSON(entry.SystemdUnits), entry.ComposePath, mustJSON(m), id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.EvaluateCompliance(ctx)
+	return s.GetProject(ctx, id)
+}
+
+func (s *Store) AuthenticateProjectKey(ctx context.Context, rawKey string) (*Project, error) {
+	hash := crypto.HashToken(rawKey)
+	var id string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM projects WHERE ingest_key_hash = ?`, hash).Scan(&id); err != nil {
+		return nil, errors.New("invalid ingest key")
+	}
+	return s.GetProject(ctx, id)
+}
+
+func (s *Store) RecordDeployment(ctx context.Context, d Deployment) error {
+	if d.ID == "" {
+		d.ID = "dep_" + uuid.NewString()[:10]
+	}
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO deployments (id, project_id, environment, commit_sha, branch, status, triggered_by, build_log, created_at, finished_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ProjectID, d.Environment, d.CommitSHA, d.Branch, d.Status, d.TriggeredBy, d.BuildLog, d.CreatedAt, d.FinishedAt,
+	)
+	if err == nil && d.Status == "succeeded" && d.CommitSHA != "" {
+		_, _ = s.db.ExecContext(ctx, `UPDATE projects SET active_commit = ? WHERE id = ?`, d.CommitSHA, d.ProjectID)
+	}
+	return err
+}
+
+func (s *Store) ListDeployments(ctx context.Context, projectID string) ([]Deployment, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, project_id, environment, commit_sha, branch, status, triggered_by, build_log, created_at, finished_at
+		 FROM deployments WHERE project_id = ? ORDER BY created_at DESC LIMIT 50`, projectID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Deployment, 0)
+	for rows.Next() {
+		var d Deployment
+		var fin sql.NullTime
+		if err := rows.Scan(&d.ID, &d.ProjectID, &d.Environment, &d.CommitSHA, &d.Branch, &d.Status, &d.TriggeredBy, &d.BuildLog, &d.CreatedAt, &fin); err != nil {
+			return nil, err
+		}
+		if fin.Valid {
+			t := fin.Time
+			d.FinishedAt = &t
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertSecret(ctx context.Context, vault *crypto.Vault, projectID, env, keyName, plainValue, updatedBy string) error {
+	enc, err := vault.Encrypt(plainValue)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO secrets (id, project_id, environment, key_name, encrypted_value, version, updated_by, updated_at)
+		 VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+		 ON CONFLICT(project_id, environment, key_name) DO UPDATE SET encrypted_value = excluded.encrypted_value, version = secrets.version + 1, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+		uuid.NewString(), projectID, env, strings.TrimSpace(keyName), enc, updatedBy, now,
+	)
+	return err
+}
+
+func (s *Store) ListSecrets(ctx context.Context, vault *crypto.Vault, projectID string, reveal bool) ([]SecretEntry, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, project_id, environment, key_name, encrypted_value, version, updated_by, updated_at
+		 FROM secrets WHERE project_id = ? ORDER BY key_name ASC`, projectID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SecretEntry, 0)
+	for rows.Next() {
+		var sec SecretEntry
+		if err := rows.Scan(&sec.ID, &sec.ProjectID, &sec.Environment, &sec.KeyName, &sec.EncryptedValue, &sec.Version, &sec.UpdatedBy, &sec.UpdatedAt); err != nil {
+			return nil, err
+		}
+		sec.MaskedValue = "••••••••"
+		if reveal {
+			if plain, err := vault.Decrypt(sec.EncryptedValue); err == nil {
+				sec.PlainValue = plain
+				if len(plain) > 4 {
+					sec.MaskedValue = plain[:2] + "••••" + plain[len(plain)-2:]
+				}
+			}
+		}
+		out = append(out, sec)
+	}
+	return out, rows.Err()
+}
+
+// EvaluateCompliance refreshes every project's compliance_status based on heartbeats and linked containers/endpoints.
+func (s *Store) EvaluateCompliance(ctx context.Context) error {
+	projects, err := s.ListProjects(ctx)
+	if err != nil {
+		return err
+	}
+	containers, err := s.ListContainers(ctx, "")
+	if err != nil {
+		return err
+	}
+	endpoints, err := s.ListAPIEndpoints(ctx)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+
+	for _, p := range projects {
+		status := "Stale"
+		hasRecentSDK := p.LastHeartbeatAt != nil && now.Sub(*p.LastHeartbeatAt) <= 90*time.Second
+		runningCnt := 0
+		unhealthyCnt := 0
+		for _, c := range containers {
+			if c.ProjectID == p.ID {
+				if strings.EqualFold(c.State, "running") {
+					runningCnt++
+				} else {
+					unhealthyCnt++
+				}
+			}
+		}
+		epHealthy := 0
+		epDown := 0
+		for _, ep := range endpoints {
+			if ep.ProjectID == p.ID {
+				if ep.Status == "healthy" {
+					epHealthy++
+				} else if ep.Status == "down" {
+					epDown++
+				}
+			}
+		}
+
+		if hasRecentSDK || runningCnt > 0 || epHealthy > 0 {
+			if unhealthyCnt > 0 || epDown > 0 {
+				status = "Degraded"
+			} else {
+				status = "Connected"
+			}
+		}
+		if status != p.ComplianceStatus {
+			_, _ = s.db.ExecContext(ctx, `UPDATE projects SET compliance_status = ? WHERE id = ?`, status, p.ID)
+		}
+	}
+	return nil
+}
+
+func (s *Store) GetOverviewStats(ctx context.Context, rangeParam string) (*OverviewStats, error) {
+	window := 15 * time.Minute
+	windowMins := int64(15)
+	useHistorical := false
+	switch strings.ToLower(strings.TrimSpace(rangeParam)) {
+	case "24h":
+		window = 24 * time.Hour
+		windowMins = 24 * 60
+		useHistorical = true
+	case "7d":
+		window = 7 * 24 * time.Hour
+		windowMins = 7 * 24 * 60
+		useHistorical = true
+	}
+	cutoff := time.Now().UTC().Add(-window)
+
+	nodes, err := s.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	projects, err := s.ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	containers, err := s.ListContainers(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	dbs, err := s.ListDatabases(ctx)
+	if err != nil {
+		return nil, err
+	}
+	eps, err := s.ListAPIEndpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	incidents, err := s.ListIncidents(ctx, "open")
+	if err != nil {
+		return nil, err
+	}
+
+	histMap := make(map[string]struct {
+		cpu      float64
+		memUsed  uint64
+		memTotal uint64
+		diskPct  float64
+	})
+	if useHistorical {
+		rows, hErr := s.db.QueryContext(ctx,
+			`SELECT node_id, COALESCE(AVG(cpu_pct), 0), COALESCE(AVG(mem_used_bytes), 0), COALESCE(AVG(mem_total_bytes), 0), COALESCE(AVG(disk_used_pct), 0)
+			 FROM node_metrics WHERE time >= ? GROUP BY node_id`,
+			cutoff,
+		)
+		if hErr == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var nid string
+				var cpu, mu, mt, dp float64
+				if rows.Scan(&nid, &cpu, &mu, &mt, &dp) == nil {
+					histMap[nid] = struct {
+						cpu      float64
+						memUsed  uint64
+						memTotal uint64
+						diskPct  float64
+					}{
+						cpu:      cpu,
+						memUsed:  uint64(mu),
+						memTotal: uint64(mt),
+						diskPct:  dp,
+					}
+				}
+			}
+		}
+	}
+
+	stats := &OverviewStats{
+		NodesTotal:         len(nodes),
+		ProjectsTotal:      len(projects),
+		ContainersTotal:    len(containers),
+		DatabasesTotal:     len(dbs),
+		EndpointsTotal:     len(eps),
+		OpenIncidents:      len(incidents),
+		LatencyTrendMs:     make([]float64, 0),
+		UnlinkedContainers: make([]ContainerRecord, 0),
+		RecentIncidents:    incidents,
+		NodeSummaries:      nodes,
+		ProjectSummaries:   projects,
+	}
+
+	var cpuSum, memSum float64
+	var metricNodes int
+	for i := range stats.NodeSummaries {
+		n := &stats.NodeSummaries[i]
+		if n.Status == "online" {
+			stats.NodesOnline++
+		}
+		if useHistorical {
+			if h, ok := histMap[n.ID]; ok && h.memTotal > 0 {
+				var hm protocol.HostMetrics
+				if n.LatestMetrics != nil {
+					hm = *n.LatestMetrics
+				}
+				hm.CPUPct = h.cpu
+				hm.MemUsedBytes = h.memUsed
+				hm.MemTotalBytes = h.memTotal
+				hm.DiskUsedPct = h.diskPct
+				n.LatestMetrics = &hm
+			}
+		}
+		if n.LatestMetrics != nil && n.LatestMetrics.MemTotalBytes > 0 {
+			cpuSum += n.LatestMetrics.CPUPct
+			memSum += (float64(n.LatestMetrics.MemUsedBytes) / float64(n.LatestMetrics.MemTotalBytes)) * 100
+			metricNodes++
+		}
+	}
+	if metricNodes > 0 {
+		stats.AvgCPUPct = cpuSum / float64(metricNodes)
+		stats.AvgMemPct = memSum / float64(metricNodes)
+	}
+
+	for _, p := range projects {
+		switch p.ComplianceStatus {
+		case "Connected":
+			stats.ProjectsConnected++
+		case "Degraded":
+			stats.ProjectsDegraded++
+		default:
+			stats.ProjectsStale++
+		}
+	}
+
+	for _, c := range containers {
+		if strings.EqualFold(c.State, "running") {
+			stats.ContainersRunning++
+		}
+		if c.ProjectID == "" {
+			stats.UnlinkedWorkloads++
+			stats.UnlinkedContainers = append(stats.UnlinkedContainers, c)
+		}
+	}
+
+	for _, ep := range eps {
+		if ep.Status == "healthy" {
+			stats.EndpointsHealthy++
+		}
+	}
+
+	// Aggregate API traffic across the selected window
+	var totalReq, err5 int64
+	var avgP95 sql.NullFloat64
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(req_count), 0), COALESCE(SUM(err_5xx), 0), AVG(p95_ms)
+		 FROM api_metrics WHERE time >= ?`,
+		cutoff,
+	).Scan(&totalReq, &err5, &avgP95)
+	stats.TotalRPM = totalReq / windowMins
+	if totalReq > 0 {
+		stats.ErrorRatePct = (float64(err5) / float64(totalReq)) * 100
+	}
+	if avgP95.Valid {
+		stats.AvgP95Ms = avgP95.Float64
+	}
+
+	// Real latency trend from api_metrics (latest 12 in window), or synthetic endpoint checks as fallback
+	if tRows, tErr := s.db.QueryContext(ctx,
+		`SELECT p95_ms FROM api_metrics WHERE time >= ? ORDER BY time DESC LIMIT 12`,
+		cutoff,
+	); tErr == nil {
+		desc := make([]float64, 0, 12)
+		for tRows.Next() {
+			var p95 float64
+			if tRows.Scan(&p95) == nil {
+				desc = append(desc, p95)
+			}
+		}
+		tRows.Close()
+		for i := len(desc) - 1; i >= 0; i-- {
+			stats.LatencyTrendMs = append(stats.LatencyTrendMs, desc[i])
+		}
+	}
+	if len(stats.LatencyTrendMs) == 0 {
+		if eRows, eErr := s.db.QueryContext(ctx,
+			`SELECT last_latency_ms FROM api_endpoints WHERE last_latency_ms > 0 ORDER BY last_checked_at ASC LIMIT 12`,
+		); eErr == nil {
+			for eRows.Next() {
+				var lat float64
+				if eRows.Scan(&lat) == nil {
+					stats.LatencyTrendMs = append(stats.LatencyTrendMs, lat)
+				}
+			}
+			eRows.Close()
+		}
+	}
+	return stats, nil
+}
+
+var (
+	reSQLBlockComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	reSQLLineComment  = regexp.MustCompile(`(?m)--[^\n]*`)
+	reSQLWhitespace   = regexp.MustCompile(`\s+`)
+	reSQLForbidden    = regexp.MustCompile(`\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|CREATE|REPLACE|ATTACH|DETACH|COPY|VACUUM|CALL|DO|EXECUTE|PREPARE|SET|LOCK|MERGE|INTO|REINDEX|CLUSTER|ANALYZE|PG_READ_FILE|PG_READ_BINARY_FILE|PG_LS_DIR|PG_STAT_FILE|PG_EXECUTE_SERVER_PROGRAM|PG_SLEEP|LO_IMPORT|LO_EXPORT|DBLINK|DBLINK_EXEC|LOAD_EXTENSION|SLEEP|BENCHMARK|RANDOMBLOB|ZEROBLOB)\b`)
+)
+
+// ValidateReadOnlySQL strips comments, rejects multi-statements, and enforces strict read-only SQL boundaries.
+func ValidateReadOnlySQL(query string) error {
+	if strings.ContainsRune(query, '\x00') {
+		return errors.New("query contains null byte")
+	}
+	if len(query) > 8192 {
+		return errors.New("query exceeds 8192 byte limit")
+	}
+	if strings.Contains(query, "/*") && !strings.Contains(query, "*/") {
+		return errors.New("unterminated SQL block comment")
+	}
+
+	cleaned := reSQLBlockComment.ReplaceAllString(query, " ")
+	cleaned = reSQLLineComment.ReplaceAllString(cleaned, " ")
+	cleaned = strings.TrimSpace(reSQLWhitespace.ReplaceAllString(cleaned, " "))
+	if cleaned == "" {
+		return errors.New("query cannot be empty")
+	}
+
+	upper := strings.ToUpper(cleaned)
+	allowedPrefixes := []string{"SELECT", "EXPLAIN", "SHOW", "PRAGMA", "WITH"}
+	ok := false
+	for _, p := range allowedPrefixes {
+		if strings.HasPrefix(upper, p+" ") || upper == p {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return errors.New("only read-only queries (SELECT, EXPLAIN, SHOW, PRAGMA) are permitted")
+	}
+	if strings.HasPrefix(upper, "PRAGMA") && strings.Contains(upper, "=") {
+		return errors.New("mutating PRAGMA assignment is forbidden")
+	}
+	if m := reSQLForbidden.FindString(upper); m != "" {
+		return fmt.Errorf("forbidden SQL keyword or function detected: %s", m)
+	}
+	if strings.Contains(strings.TrimSuffix(cleaned, ";"), ";") {
+		return errors.New("multiple statements are not allowed")
+	}
+	return nil
+}
