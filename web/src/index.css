@@ -1,0 +1,63 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Urbanist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: #ffffff;
+  --color-surface-outer: #f7f7f7;
+  --color-surface-subtle: #f9f9f9;
+  --color-surface-tile: #f2f2f2;
+
+  --color-dark-base: #0d0d0d;
+  --color-dark-elevated: #1a1a1a;
+  --color-dark-chip: #323232;
+
+  --color-vermilion: #d93814;
+  --color-amber: #ffd027;
+  --color-emerald: #138a4e;
+  --color-violet: #8a5cff;
+
+  --color-ink-primary: #0f0f0f;
+  --color-ink-display-muted: #525252;
+  --color-ink-secondary: #3d3d3d;
+  --color-ink-micro: #4a4a4a;
+  --color-hairline: #d4d4d4;
+
+  --radius-shell: 36px;
+  --radius-bento: 24px;
+  --radius-squircle: 14px;
+  --radius-pill: 9999px;
+
+  --shadow-card-float: 0 12px 32px -12px rgba(13, 13, 13, 0.08);
+  --shadow-glow-vermilion: 0 14px 36px -8px rgba(217, 56, 20, 0.3);
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-ink-primary);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: #525252;
+    opacity: 1;
+  }
+}
+
+.bg-graph-paper {
+  background-color: #f7f7f7;
+  background-image:
+    linear-gradient(to right, rgba(230, 230, 230, 0.75) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(230, 230, 230, 0.75) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+.tabular-nums-ramos {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
