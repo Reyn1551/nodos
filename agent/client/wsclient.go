@@ -424,6 +424,7 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 		if cmdText == "" {
 			cmdText = req.Args["cmd"]
 		}
+		cmdText = normalizeShellCommand(cmdText)
 		cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(cmdCtx, "sh", "-c", cmdText).CombinedOutput()
@@ -509,6 +510,39 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 		resp.Error = "unknown command action: " + req.Action
 	}
 	return resp
+}
+
+func stripSudoPrefix(cmdText string, isRoot bool) string {
+	trimmed := strings.TrimSpace(cmdText)
+	if !isRoot {
+		return trimmed
+	}
+	if trimmed != "sudo" && !strings.HasPrefix(trimmed, "sudo ") && !strings.HasPrefix(trimmed, "sudo\t") {
+		return trimmed
+	}
+	afterSudo := strings.TrimLeft(trimmed[len("sudo"):], " \t")
+	for strings.HasPrefix(afterSudo, "-") {
+		if strings.HasPrefix(afterSudo, "-u") {
+			return trimmed
+		}
+		sp := strings.IndexAny(afterSudo, " \t")
+		if sp < 0 {
+			return trimmed
+		}
+		flag := afterSudo[:sp]
+		if flag != "-n" && flag != "-E" && flag != "--non-interactive" && flag != "--preserve-env" {
+			return trimmed
+		}
+		afterSudo = strings.TrimLeft(afterSudo[sp:], " \t")
+	}
+	if afterSudo == "" {
+		return trimmed
+	}
+	return afterSudo
+}
+
+func normalizeShellCommand(cmdText string) string {
+	return stripSudoPrefix(cmdText, os.Geteuid() == 0)
 }
 
 func toWSURL(serverURL, p string) (string, error) {
