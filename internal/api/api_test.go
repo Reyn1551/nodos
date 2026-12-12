@@ -1,0 +1,486 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/reynboo/nodos/internal/auth"
+	"github.com/reynboo/nodos/internal/crypto"
+	"github.com/reynboo/nodos/internal/hub"
+	"github.com/reynboo/nodos/internal/store"
+)
+
+func setupTestServerFull(t *testing.T) (http.Handler, *store.Store, *Server, *auth.TokenManager) {
+	t.Helper()
+	dir := t.TempDir()
+	vault, err := crypto.LoadOrCreateVault(dir)
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+	st, err := store.Open(dir + "/test.db")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tm := auth.NewTokenManager(vault.SigningKey())
+	h := hub.New(st, log)
+	srv := NewServer(st, h, vault, tm, log, nil)
+	return srv.Router(), st, srv, tm
+}
+
+func setupTestServer(t *testing.T) (http.Handler, *store.Store) {
+	handler, st, _, _ := setupTestServerFull(t)
+	return handler, st
+}
+
+func doReq(t *testing.T, handler http.Handler, method, path, token string, headers map[string]string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestControlPlaneWorkflow(t *testing.T) {
+	handler, _ := setupTestServer(t)
+
+	// 1. Unauthenticated request blocked
+	rr := doReq(t, handler, http.MethodGet, "/api/v1/nodes", "", nil, nil)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated request, got %d", rr.Code)
+	}
+
+	// 2. Invalid login rejected
+	rr = doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
+		"email": "admin@nodos.local", "password": "wrong-password",
+	})
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad password, got %d", rr.Code)
+	}
+
+	// 3. Valid login returns session token
+	rr = doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
+		"email": "admin@nodos.local", "password": "nodos-admin-123",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 login, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &loginRes)
+	if loginRes.Token == "" {
+		t.Fatal("empty login token")
+	}
+
+	// 4. Create bootstrap token and enroll a VPS node
+	rr = doReq(t, handler, http.MethodPost, "/api/v1/nodes/bootstrap-token", loginRes.Token, nil, map[string]string{
+		"node_name": "vps-sgp-test",
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 bootstrap token, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var btRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &btRes)
+
+	rr = doReq(t, handler, http.MethodPost, "/api/v1/agents/enroll", "", nil, map[string]string{
+		"token": btRes.Token, "hostname": "sgp-host-01", "node_name": "vps-sgp-test",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 enroll, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var enrollRes struct {
+		NodeID      string `json:"node_id"`
+		AgentSecret string `json:"agent_secret"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &enrollRes)
+	if enrollRes.NodeID == "" || enrollRes.AgentSecret == "" {
+		t.Fatalf("expected node_id and agent_secret, got %+v", enrollRes)
+	}
+
+	// 5. Create Project, store encrypted secret, verify masked vs reveal
+	rr = doReq(t, handler, http.MethodPost, "/api/v1/projects", loginRes.Token, nil, map[string]any{
+		"name":     "Billing API",
+		"repo_url": "github.com/reynboo/billing",
+		"node_ids": []string{enrollRes.NodeID},
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 project, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var projRes struct {
+		Project struct {
+			ID string `json:"id"`
+		} `json:"project"`
+		IngestKey string `json:"ingest_key"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &projRes)
+
+	rr = doReq(t, handler, http.MethodPut, "/api/v1/projects/"+projRes.Project.ID+"/secrets", loginRes.Token, nil, map[string]string{
+		"environment": "production",
+		"key_name":    "STRIPE_SECRET",
+		"value":       "sk_live_999888777",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 secret upsert, got %d", rr.Code)
+	}
+
+	rr = doReq(t, handler, http.MethodGet, "/api/v1/projects/"+projRes.Project.ID+"/secrets", loginRes.Token, nil, nil)
+	if bytes.Contains(rr.Body.Bytes(), []byte("sk_live_999888777")) {
+		t.Fatal("plaintext secret leaked when reveal=0")
+	}
+
+	rr = doReq(t, handler, http.MethodGet, "/api/v1/projects/"+projRes.Project.ID+"/secrets?reveal=1", loginRes.Token, nil, nil)
+	if !bytes.Contains(rr.Body.Bytes(), []byte("sk_live_999888777")) {
+		t.Fatal("expected decrypted secret when reveal=1")
+	}
+
+	// 6. SDK Telemetry ingest flips project compliance status to Connected
+	rr = doReq(t, handler, http.MethodPost, "/api/v1/ingest/telemetry", "", map[string]string{
+		"X-Nodos-Key": projRes.IngestKey,
+	}, map[string]any{
+		"project_id":  projRes.Project.ID,
+		"environment": "production",
+		"commit_sha":  "abc1234",
+		"route_stats": []map[string]any{
+			{"method": "POST", "route": "/v1/pay", "count": 42, "status_2xx": 40, "status_4xx": 1, "status_5xx": 1, "p50_ms": 12.1, "p95_ms": 38.4, "p99_ms": 75.0},
+		},
+		"errors": []map[string]any{
+			{"fingerprint": "err_1", "message": "timeout", "route": "/v1/pay", "method": "POST", "count": 1, "stacktrace": "trace..."},
+		},
+	})
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 ingest, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	rr = doReq(t, handler, http.MethodGet, "/api/v1/projects/"+projRes.Project.ID, loginRes.Token, nil, nil)
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"compliance_status":"Connected"`)) {
+		t.Fatalf("expected Connected compliance status after telemetry ingest: %s", rr.Body.String())
+	}
+
+	// 7. Read-only SQL query validation blocks mutating queries
+	rr = doReq(t, handler, http.MethodPost, "/api/v1/databases", loginRes.Token, nil, map[string]any{
+		"name": "Billing DB", "engine": "postgres", "node_id": enrollRes.NodeID, "db_name": "billing_prod",
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 database, got %d", rr.Code)
+	}
+	var dbRes struct {
+		Database struct {
+			ID string `json:"id"`
+		} `json:"database"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &dbRes)
+
+	rr = doReq(t, handler, http.MethodPost, "/api/v1/databases/"+dbRes.Database.ID+"/query", loginRes.Token, nil, map[string]string{
+		"query": "DROP TABLE users;",
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting DROP TABLE, got %d", rr.Code)
+	}
+
+	// 8. Audit logs captured
+	rr = doReq(t, handler, http.MethodGet, "/api/v1/audit-logs", loginRes.Token, nil, nil)
+	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte("secrets.reveal")) {
+		t.Fatalf("expected audit logs containing secrets.reveal, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestValidateReadOnlySQL(t *testing.T) {
+	for _, good := range []string{
+		"SELECT id, name FROM projects LIMIT 10;",
+		"WITH recent AS (SELECT id FROM projects) SELECT * FROM recent;",
+	} {
+		if err := store.ValidateReadOnlySQL(good); err != nil {
+			t.Fatalf("expected SQL %q to pass, got %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		"DELETE FROM users;",
+		"INSERT INTO users VALUES ('a');",
+		"SELECT 1; DROP TABLE users;",
+		"UPDATE projects SET name='x';",
+		"SELECT /* drop */ * FROM users; DELETE FROM users;",
+		"SELECT\t1; DROP TABLE users;",
+		"COPY users TO PROGRAM 'id';",
+		"SELECT pg_read_file('/etc/passwd');",
+		"SELECT pg_sleep(10);",
+		"SELECT * FROM pg_ls_dir('.');",
+		"PRAGMA query_only = 0;",
+		"PRAGMA writable_schema = ON;",
+		"SELECT 1 -- comment\n; INSERT INTO users VALUES('a');",
+		"ATTACH DATABASE '/tmp/pwn.db' AS pwn;",
+	} {
+		if err := store.ValidateReadOnlySQL(bad); err == nil {
+			t.Fatalf("expected error for mutating/bypass SQL %q", bad)
+		}
+	}
+}
+
+func TestSecurityHeadersAndStrictCORS(t *testing.T) {
+	handler, _ := setupTestServer(t)
+
+	// Security headers on standard endpoint
+	rr := doReq(t, handler, http.MethodGet, "/healthz", "", map[string]string{
+		"Origin": "https://evil.attacker.com",
+	}, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /healthz, got %d", rr.Code)
+	}
+	if rr.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("untrusted Origin reflected in ACAO header: %q", rr.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if rr.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing X-Content-Type-Options: nosniff, got %q", rr.Header().Get("X-Content-Type-Options"))
+	}
+	if rr.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing X-Frame-Options: DENY, got %q", rr.Header().Get("X-Frame-Options"))
+	}
+	if rr.Header().Get("Referrer-Policy") != "strict-origin-when-cross-origin" {
+		t.Fatalf("unexpected Referrer-Policy: %q", rr.Header().Get("Referrer-Policy"))
+	}
+	if !strings.Contains(rr.Header().Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Fatalf("missing strict Content-Security-Policy, got %q", rr.Header().Get("Content-Security-Policy"))
+	}
+
+	// Untrusted preflight must not receive permissive CORS headers
+	optRR := doReq(t, handler, http.MethodOptions, "/api/v1/nodes", "", map[string]string{
+		"Origin": "https://evil.attacker.com",
+	}, nil)
+	if optRR.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("untrusted preflight reflected Origin: %q", optRR.Header().Get("Access-Control-Allow-Origin"))
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	handler, _ := setupTestServer(t)
+
+	sawRateLimit := false
+	for i := 0; i < 15; i++ {
+		rr := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
+			"email": "admin@nodos.local", "password": "wrong-password",
+		})
+		if rr.Code == http.StatusTooManyRequests {
+			sawRateLimit = true
+			if rr.Header().Get("Retry-After") == "" {
+				t.Fatal("expected Retry-After header on login 429")
+			}
+			break
+		}
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401 before rate limit, got %d", i+1, rr.Code)
+		}
+	}
+	if !sawRateLimit {
+		t.Fatal("expected login rate limiter to return 429 after burst of failed logins")
+	}
+}
+
+func TestSSRFAndRBACAndDeployLock(t *testing.T) {
+	handler, _, srv, tm := setupTestServerFull(t)
+
+	// Log in as seeded owner
+	rr := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
+		"email": "admin@nodos.local", "password": "nodos-admin-123",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &loginRes)
+	ownerTok := loginRes.Token
+
+	// Enroll a node & create a project
+	btRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/bootstrap-token", ownerTok, nil, map[string]string{
+		"node_name": "lock-test-vps",
+	})
+	var btRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(btRR.Body.Bytes(), &btRes)
+
+	enrRR := doReq(t, handler, http.MethodPost, "/api/v1/agents/enroll", "", nil, map[string]string{
+		"token": btRes.Token, "hostname": "lock-host", "node_name": "lock-test-vps",
+	})
+	var enrRes struct {
+		NodeID string `json:"node_id"`
+	}
+	_ = json.Unmarshal(enrRR.Body.Bytes(), &enrRes)
+
+	projRR := doReq(t, handler, http.MethodPost, "/api/v1/projects", ownerTok, nil, map[string]any{
+		"name":     "Lock Service",
+		"repo_url": "github.com/reynboo/lock-service",
+		"node_ids": []string{enrRes.NodeID},
+	})
+	if projRR.Code != http.StatusCreated {
+		t.Fatalf("create project failed: %d %s", projRR.Code, projRR.Body.String())
+	}
+	var projRes struct {
+		Project struct {
+			ID string `json:"id"`
+		} `json:"project"`
+	}
+	_ = json.Unmarshal(projRR.Body.Bytes(), &projRes)
+
+	// 1. SSRF rejection on synthetic API endpoints & alert webhooks
+	t.Setenv("NODOS_ALLOW_PRIVATE_TARGETS", "")
+	for _, ssrfURL := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"file:///etc/passwd",
+		"http://127.0.0.1:8080/health",
+	} {
+		apiRR := doReq(t, handler, http.MethodPost, "/api/v1/apis", ownerTok, nil, map[string]any{
+			"name": "SSRF Probe", "url": ssrfURL, "interval_sec": 30, "expected_status": 200,
+		})
+		if apiRR.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 SSRF block for API check URL %q, got %d (%s)", ssrfURL, apiRR.Code, apiRR.Body.String())
+		}
+
+		alertRR := doReq(t, handler, http.MethodPost, "/api/v1/alerts/rules", ownerTok, nil, map[string]any{
+			"name": "SSRF Hook", "metric_type": "cpu_pct", "threshold": 80,
+			"channel_type": "webhook", "channel_target": ssrfURL,
+		})
+		if alertRR.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 SSRF block for webhook URL %q, got %d (%s)", ssrfURL, alertRR.Code, alertRR.Body.String())
+		}
+	}
+
+	// 2. shell_exec RBAC: operator must get 403 Forbidden, owner must pass RBAC gate
+	opTok, err := tm.SignToken("u-op-1", "op@nodos.local", "Operator", "operator", time.Hour)
+	if err != nil {
+		t.Fatalf("sign operator token: %v", err)
+	}
+	opCmdRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+enrRes.NodeID+"/command", opTok, nil, map[string]any{
+		"action": "shell_exec", "target": "id",
+	})
+	if opCmdRR.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator shell_exec, got %d (%s)", opCmdRR.Code, opCmdRR.Body.String())
+	}
+
+	ownerCmdRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+enrRes.NodeID+"/command", ownerTok, nil, map[string]any{
+		"action": "shell_exec", "target": "id",
+	})
+	if ownerCmdRR.Code == http.StatusForbidden || ownerCmdRR.Code == http.StatusUnauthorized {
+		t.Fatalf("expected owner to pass shell_exec RBAC gate, got %d (%s)", ownerCmdRR.Code, ownerCmdRR.Body.String())
+	}
+
+	// 3. Deployment concurrency lock returns 409 Conflict when deploy is active
+	release, locked := srv.acquireDeployLock(projRes.Project.ID, "production")
+	if !locked {
+		t.Fatal("expected initial deploy lock acquisition to succeed")
+	}
+	conflictRR := doReq(t, handler, http.MethodPost, "/api/v1/projects/"+projRes.Project.ID+"/deploy", ownerTok, nil, map[string]any{
+		"commit_sha": "deadbeef",
+	})
+	release()
+	if conflictRR.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when concurrent deploy active, got %d (%s)", conflictRR.Code, conflictRR.Body.String())
+	}
+
+	// Verify lock released cleanly
+	release2, locked2 := srv.acquireDeployLock(projRes.Project.ID, "production")
+	if !locked2 {
+		t.Fatal("expected deploy lock to be re-acquirable after release")
+	}
+	release2()
+}
+
+func TestInstallScriptAgentDownloadsAndOverviewRanges(t *testing.T) {
+	handler, _ := setupTestServer(t)
+
+	// 1. /install.sh serves binary download logic cleanly
+	instRR := doReq(t, handler, http.MethodGet, "/install.sh", "", nil, nil)
+	if instRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /install.sh, got %d", instRR.Code)
+	}
+	body := instRR.Body.String()
+	if !strings.Contains(body, "/downloads/nodos-agent-linux-") || !strings.Contains(body, "--config /etc/nodos/agent.json") {
+		t.Fatalf("unexpected /install.sh script body: %s", body)
+	}
+
+	// 2. Invalid architecture rejected
+	badArchRR := doReq(t, handler, http.MethodGet, "/downloads/nodos-agent-linux-ppc64le", "", nil, nil)
+	if badArchRR.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unsupported arch, got %d", badArchRR.Code)
+	}
+
+	// 3. Valid binary download from NODOS_AGENT_BIN_DIR
+	binDir := t.TempDir()
+	fakeBin := filepath.Join(binDir, "nodos-agent-linux-amd64")
+	if err := os.WriteFile(fakeBin, []byte("ELF-TEST-BINARY"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NODOS_AGENT_BIN_DIR", binDir)
+	dlRR := doReq(t, handler, http.MethodGet, "/downloads/nodos-agent-linux-amd64", "", nil, nil)
+	if dlRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid binary download, got %d: %s", dlRR.Code, dlRR.Body.String())
+	}
+	if dlRR.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("expected application/octet-stream, got %q", dlRR.Header().Get("Content-Type"))
+	}
+	if dlRR.Body.String() != "ELF-TEST-BINARY" {
+		t.Fatalf("unexpected binary payload: %q", dlRR.Body.String())
+	}
+
+	headRR := doReq(t, handler, http.MethodHead, "/downloads/nodos-agent-linux-amd64", "", nil, nil)
+	if headRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 on HEAD binary download, got %d", headRR.Code)
+	}
+
+	// 4. Overview endpoints accept live, 24h, and 7d ranges and return empty real latency array when no metrics exist
+	loginRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
+		"email": "admin@nodos.local", "password": "nodos-admin-123",
+	})
+	if loginRR.Code != http.StatusOK {
+		t.Fatalf("login failed: %d", loginRR.Code)
+	}
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(loginRR.Body.Bytes(), &loginRes)
+
+	for _, r := range []string{"live", "24h", "7d"} {
+		ovRR := doReq(t, handler, http.MethodGet, "/api/v1/overview?range="+r, loginRes.Token, nil, nil)
+		if ovRR.Code != http.StatusOK {
+			t.Fatalf("expected 200 for overview range=%s, got %d: %s", r, ovRR.Code, ovRR.Body.String())
+		}
+		var ov struct {
+			LatencyTrendMs []float64 `json:"latency_trend_ms"`
+		}
+		if err := json.Unmarshal(ovRR.Body.Bytes(), &ov); err != nil {
+			t.Fatalf("decode overview range=%s: %v", r, err)
+		}
+		if ov.LatencyTrendMs == nil || len(ov.LatencyTrendMs) != 0 {
+			t.Fatalf("expected empty non-null latency_trend_ms for range=%s, got %#v", r, ov.LatencyTrendMs)
+		}
+	}
+}
