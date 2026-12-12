@@ -1,0 +1,109 @@
+services:
+  nodos-server:
+    build:
+      context: .
+      target: server
+    image: nodos-server:latest
+    container_name: nodos-control-plane
+    restart: unless-stopped
+    ports:
+      - "${NODOS_PORT:-8080}:8080"
+    environment:
+      NODOS_ADDR: "${NODOS_ADDR:-:8080}"
+      NODOS_DATA_DIR: "${NODOS_DATA_DIR:-/data}"
+      NODOS_ADMIN_EMAIL: "${NODOS_ADMIN_EMAIL:-admin@nodos.local}"
+      NODOS_ADMIN_PASSWORD: "${NODOS_ADMIN_PASSWORD:-nodos-admin-123}"
+      NODOS_ALLOWED_ORIGINS: "${NODOS_ALLOWED_ORIGINS:-}"
+      NODOS_ALLOW_PRIVATE_TARGETS: "${NODOS_ALLOW_PRIVATE_TARGETS:-false}"
+      NODOS_PUBLIC_URL: "${NODOS_PUBLIC_URL:-}"
+    volumes:
+      - nodos_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  nodos-agent:
+    profiles: ["agent"]
+    build:
+      context: .
+      target: agent
+    image: nodos-agent:latest
+    container_name: nodos-agent
+    restart: unless-stopped
+    depends_on:
+      nodos-server:
+        condition: service_healthy
+    environment:
+      NODOS_SERVER_URL: "${NODOS_SERVER_URL:-http://nodos-server:8080}"
+      NODOS_BOOTSTRAP_TOKEN: "${NODOS_BOOTSTRAP_TOKEN:-}"
+      NODOS_NODE_NAME: "${NODOS_NODE_NAME:-docker-host}"
+      NODOS_COMPOSE_ROOTS: "${NODOS_COMPOSE_ROOTS:-/srv,/opt,/home,/var/apps}"
+      NODOS_HOST_PROC: "/host/proc"
+      NODOS_HOST_CGROUP: "/host/cgroup"
+      NODOS_HOST_OS_RELEASE: "/host/etc/os-release"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /proc:/host/proc:ro
+      - /sys/fs/cgroup:/host/cgroup:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      - nodos_agent_data:/var/lib/nodos
+      - nodos_backups:/var/backups/nodos
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ -f /var/lib/nodos/agent.json ]; then
+          exec /usr/local/bin/nodos-agent --config /var/lib/nodos/agent.json
+        else
+          exec /usr/local/bin/nodos-agent --server "$$NODOS_SERVER_URL" --config /var/lib/nodos/agent.json --node-name "$$NODOS_NODE_NAME" --token "$$NODOS_BOOTSTRAP_TOKEN"
+        fi
+
+  timescaledb:
+    profiles: ["enterprise-store"]
+    image: timescale/timescaledb:latest-pg16
+    container_name: nodos-timescaledb
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-nodos}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-nodos_dev_password}"
+      POSTGRES_DB: "${POSTGRES_DB:-nodos}"
+    volumes:
+      - nodos_pg:/var/lib/postgresql/data
+      - ./migrations/postgres/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-nodos}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    profiles: ["enterprise-store"]
+    image: redis:7-alpine
+    container_name: nodos-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  nodos_data:
+  nodos_agent_data:
+  nodos_backups:
+  nodos_pg:
