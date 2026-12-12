@@ -1,0 +1,247 @@
+package api
+
+import (
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/reynboo/nodos/internal/auth"
+	"github.com/reynboo/nodos/internal/crypto"
+	"github.com/reynboo/nodos/internal/hub"
+	"github.com/reynboo/nodos/internal/ratelimit"
+	"github.com/reynboo/nodos/internal/store"
+)
+
+type Server struct {
+	store    *store.Store
+	hub      *hub.Hub
+	vault    *crypto.Vault
+	tm       *auth.TokenManager
+	log      *slog.Logger
+	staticFS fs.FS
+
+	deployMu      sync.Mutex
+	activeDeploys map[string]bool
+}
+
+func NewServer(st *store.Store, h *hub.Hub, v *crypto.Vault, tm *auth.TokenManager, log *slog.Logger, staticFS fs.FS) *Server {
+	return &Server{
+		store:         st,
+		hub:           h,
+		vault:         v,
+		tm:            tm,
+		log:           log,
+		staticFS:      staticFS,
+		activeDeploys: make(map[string]bool),
+	}
+}
+
+func (s *Server) Router() http.Handler {
+	r := chi.NewRouter()
+	r.Use(middleware.Recoverer)
+	r.Use(securityHeadersMiddleware)
+	r.Use(corsMiddleware)
+
+	loginLimiter := ratelimit.New(10, time.Minute)
+	enrollLimiter := ratelimit.New(10, time.Minute)
+	ingestLimiter := ratelimit.New(120, time.Minute)
+
+	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "nodos-control-plane"})
+	})
+	r.Get("/install.sh", s.handleInstallScript)
+	r.Head("/install.sh", s.handleInstallScript)
+	r.Get("/downloads/nodos-agent-linux-{arch}", s.handleDownloadAgentBinary)
+	r.Head("/downloads/nodos-agent-linux-{arch}", s.handleDownloadAgentBinary)
+
+	// Agent enrollment & WebSocket gateway
+	r.With(enrollLimiter.Middleware).Post("/api/v1/agents/enroll", s.handleAgentEnroll)
+	r.Get("/ws/agent", s.hub.HandleAgentWS)
+
+	// Project SDK high-throughput telemetry ingestion (authenticated by X-Nodos-Key)
+	r.With(ingestLimiter.Middleware).Post("/api/v1/ingest/telemetry", s.handleTelemetryIngest)
+
+	// Public auth endpoint (rate-limited)
+	r.With(loginLimiter.Middleware).Post("/api/v1/auth/login", s.handleLogin)
+
+	// Protected user routes
+	r.Group(func(pr chi.Router) {
+		pr.Use(auth.Middleware(s.tm))
+
+		pr.Get("/ws/live", s.hub.HandleLiveWS)
+		pr.Get("/api/v1/auth/me", s.handleMe)
+		pr.Get("/api/v1/audit-logs", s.handleListAuditLogs)
+		pr.Get("/api/v1/overview", s.handleOverview)
+
+		// VPS Nodes
+		pr.Get("/api/v1/nodes", s.handleListNodes)
+		pr.Get("/api/v1/nodes/{id}", s.handleGetNode)
+		pr.Get("/api/v1/nodes/{id}/metrics", s.handleGetNodeMetrics)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/nodes/bootstrap-token", s.handleCreateBootstrapToken)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/nodes/{id}/command", s.handleNodeCommand)
+		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/nodes/{id}", s.handleDeleteNode)
+
+		// Projects, Deployments & Secrets
+		pr.Get("/api/v1/projects", s.handleListProjects)
+		pr.Get("/api/v1/projects/{id}", s.handleGetProject)
+		pr.Get("/api/v1/projects/{id}/deployments", s.handleListDeployments)
+		pr.Get("/api/v1/projects/{id}/secrets", s.handleListSecrets)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects", s.handleCreateProject)
+		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/projects/{id}", s.handleDeleteProject)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/sync-manifest", s.handleSyncManifest)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/deploy", s.handleDeployProject)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Put("/api/v1/projects/{id}/secrets", s.handleUpdateSecrets)
+
+		// Docker & Compose
+		pr.Get("/api/v1/docker/containers", s.handleListContainers)
+		pr.Get("/api/v1/docker/{nodeId}/containers/{cid}/logs", s.handleContainerLogs)
+		pr.Get("/api/v1/docker/{nodeId}/compose", s.handleGetCompose)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/docker/{nodeId}/containers/{cid}/action", s.handleContainerAction)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Put("/api/v1/docker/{nodeId}/compose", s.handleApplyCompose)
+
+		// Databases
+		pr.Get("/api/v1/databases", s.handleListDatabases)
+		pr.Get("/api/v1/databases/{id}/backups", s.handleListDBBackups)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/databases", s.handleCreateDatabase)
+		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/databases/{id}", s.handleDeleteDatabase)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/databases/{id}/backups", s.handleTriggerDBBackup)
+		pr.With(auth.RequireRole("owner", "admin")).Post("/api/v1/databases/{id}/restore", s.handleRestoreDBBackup)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/databases/{id}/query", s.handleDBQuery)
+
+		// APIs & Errors
+		pr.Get("/api/v1/apis", s.handleListAPIEndpoints)
+		pr.Get("/api/v1/apis/metrics", s.handleListAPIMetrics)
+		pr.Get("/api/v1/errors", s.handleListErrorGroups)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/apis", s.handleCreateAPIEndpoint)
+		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/apis/{id}", s.handleDeleteAPIEndpoint)
+
+		// Alerts, Incidents & Maintenance
+		pr.Get("/api/v1/alerts/rules", s.handleListAlertRules)
+		pr.Get("/api/v1/incidents", s.handleListIncidents)
+		pr.Get("/api/v1/maintenance", s.handleListMaintenance)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/alerts/rules", s.handleCreateAlertRule)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/alerts/rules/{id}", s.handleToggleAlertRule)
+		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/alerts/rules/{id}", s.handleDeleteAlertRule)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/incidents/{id}/ack", s.handleAckIncident)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/incidents/{id}/resolve", s.handleResolveIncident)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/maintenance", s.handleCreateMaintenance)
+		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/maintenance/{id}", s.handleDeleteMaintenance)
+	})
+
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+			writeError(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
+		if s.staticFS != nil {
+			s.serveSPA(w, r)
+			return
+		}
+		writeError(w, http.StatusNotFound, "not found")
+	})
+
+	return r
+}
+
+func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
+	cleaned := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+	if cleaned == "" || cleaned == "." {
+		cleaned = "index.html"
+	}
+	f, err := s.staticFS.Open(cleaned)
+	if err != nil {
+		cleaned = "index.html"
+		f, err = s.staticFS.Open(cleaned)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	defer f.Close()
+
+	if stat, err := f.Stat(); err == nil && stat.IsDir() {
+		f2, err2 := s.staticFS.Open("index.html")
+		if err2 != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f2.Close()
+		f = f2
+		cleaned = "index.html"
+	}
+
+	if rs, ok := f.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, cleaned, time.Time{}, rs)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set(
+			"Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+		)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		w.Header().Add("Vary", "Origin")
+
+		if origin != "" {
+			if isOriginAllowed(origin, r.Host) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Nodos-Key")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			} else if r.Method == http.MethodOptions {
+				writeError(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isOriginAllowed(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if reqHost != "" && strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	hostOnly := u.Hostname()
+	if hostOnly == "localhost" || hostOnly == "127.0.0.1" {
+		return true
+	}
+	if raw := strings.TrimSpace(os.Getenv("NODOS_ALLOWED_ORIGINS")); raw != "" {
+		for _, allowed := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(allowed), origin) {
+				return true
+			}
+		}
+	}
+	return false
+}
