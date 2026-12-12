@@ -1,0 +1,28 @@
+# Build outputs and runtime state
+bin/
+data/
+dist/
+web/dist/
+web/node_modules/
+web/tsconfig.tsbuildinfo
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Databases and logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
