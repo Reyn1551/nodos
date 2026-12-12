@@ -1,0 +1,37 @@
+{
+  "$schema": "https://nodos.domain/schemas/nodos.v1.json",
+  "project": {
+    "id": "prj_billing_core",
+    "name": "Billing Core API",
+    "owner": "reynboo",
+    "repository": "github.com/reynboo/billing-core"
+  },
+  "environments": {
+    "production": {
+      "vps_nodes": ["vps-sgp-01"],
+      "runtime": "docker-compose",
+      "compose_path": "/srv/apps/billing-core/docker-compose.yml",
+      "containers": ["billing-api", "billing-worker"],
+      "systemd_units": ["nginx.service"],
+      "databases": [
+        {
+          "ref": "db_billing_pg",
+          "engine": "postgres",
+          "host": "127.0.0.1",
+          "port": 5432,
+          "name": "billing_prod",
+          "backup_cron": "0 2 * * *"
+        }
+      ],
+      "endpoints": [
+        {
+          "url": "https://api.billing.example.com/health",
+          "method": "GET",
+          "interval_sec": 30,
+          "expected_status": 200
+        }
+      ],
+      "alert_channel": "telegram-ops-critical"
+    }
+  }
+}
