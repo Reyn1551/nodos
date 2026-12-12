@@ -20,8 +20,12 @@ import { DockerPage } from './pages/DockerPage'
 import { DatabasesPage } from './pages/DatabasesPage'
 import { ApisPage } from './pages/ApisPage'
 import { AlertsAuditPage } from './pages/AlertsAuditPage'
+import { FullTerminalPage } from './pages/FullTerminalPage'
 
 export function App() {
+  const [terminalNodeId, setTerminalNodeId] = useState<string>(
+    () => new URLSearchParams(window.location.search).get('terminal')?.trim() || ''
+  )
   const [user, setUser] = useState<User | null>(null)
   const [checkingAuth, setCheckingAuth] = useState(true)
   const [page, setPage] = useState<PageKey>('overview')
@@ -208,6 +212,20 @@ export function App() {
 
   if (!user) {
     return <LoginPage onSuccess={(u) => setUser(u)} />
+  }
+
+  if (terminalNodeId) {
+    return (
+      <FullTerminalPage
+        nodeId={terminalNodeId}
+        onExit={() => {
+          setTerminalNodeId('')
+          const u = new URL(window.location.href)
+          u.searchParams.delete('terminal')
+          window.history.replaceState({}, '', u.pathname + u.search)
+        }}
+      />
+    )
   }
 
   return (

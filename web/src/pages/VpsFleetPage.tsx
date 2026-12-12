@@ -408,6 +408,13 @@ export function VpsFleetPage({ nodes, onRefresh, onOpenConnectVPS }: VpsFleetPag
                 promptHost={detail.name}
                 onRunCommand={runShell}
                 onClear={() => setTermOut('')}
+                onOpenNewPage={() =>
+                  window.open(
+                    `${window.location.origin}/?terminal=${encodeURIComponent(detail.id)}`,
+                    '_blank',
+                    'noopener,noreferrer'
+                  )
+                }
               />
             </div>
           )}
