@@ -1,0 +1,387 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { X, Copy, Check } from 'lucide-react'
+import {
+  ContainerRecord,
+  DatabaseRecord,
+  OverviewStats,
+  PageKey,
+  Project,
+  User,
+  VPSNode,
+} from './types'
+import { apiFetch, getToken, setToken } from './lib/api'
+import { Navbar } from './components/Navbar'
+import { CommandPalette } from './components/CommandPalette'
+import { LoginPage } from './pages/LoginPage'
+import { OverviewPage } from './pages/OverviewPage'
+import { VpsFleetPage } from './pages/VpsFleetPage'
+import { ProjectsPage } from './pages/ProjectsPage'
+import { DockerPage } from './pages/DockerPage'
+import { DatabasesPage } from './pages/DatabasesPage'
+import { ApisPage } from './pages/ApisPage'
+import { AlertsAuditPage } from './pages/AlertsAuditPage'
+
+export function App() {
+  const [user, setUser] = useState<User | null>(null)
+  const [checkingAuth, setCheckingAuth] = useState(true)
+  const [page, setPage] = useState<PageKey>('overview')
+
+  const [overview, setOverview] = useState<OverviewStats | null>(null)
+  const [overviewRange, setOverviewRange] = useState<'live' | '24h' | '7d'>('live')
+  const overviewRangeRef = useRef<'live' | '24h' | '7d'>('live')
+  const [nodes, setNodes] = useState<VPSNode[]>([])
+  const [projects, setProjects] = useState<Project[]>([])
+  const [containers, setContainers] = useState<ContainerRecord[]>([])
+  const [databases, setDatabases] = useState<DatabaseRecord[]>([])
+
+  const [wsConnected, setWsConnected] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+
+  // Connect VPS modal
+  const [connectOpen, setConnectOpen] = useState(false)
+  const [newNodeName, setNewNodeName] = useState('')
+  const [publicURLOverride, setPublicURLOverride] = useState('')
+  const [enrollData, setEnrollData] = useState<{
+    install_command: string
+    manual_command: string
+    token: string
+    node_name: string
+  } | null>(null)
+  const [copiedCmd, setCopiedCmd] = useState(false)
+  const [connectError, setConnectError] = useState('')
+  const wsDebounceRef = useRef<number | null>(null)
+
+  const refreshAll = useCallback(async () => {
+    if (!getToken()) return
+    try {
+      const [ov, nd, pr, dk, db] = await Promise.all([
+        apiFetch<OverviewStats>(`/api/v1/overview?range=${overviewRangeRef.current}`),
+        apiFetch<{ items: VPSNode[] }>('/api/v1/nodes'),
+        apiFetch<{ items: Project[] }>('/api/v1/projects'),
+        apiFetch<{ items: ContainerRecord[] }>('/api/v1/docker/containers'),
+        apiFetch<{ items: DatabaseRecord[] }>('/api/v1/databases'),
+      ])
+      setOverview(ov)
+      setNodes(nd.items || [])
+      setProjects(pr.items || [])
+      setContainers(dk.items || [])
+      setDatabases(db.items || [])
+    } catch {
+      // handled gracefully
+    }
+  }, [])
+
+  useEffect(() => {
+    overviewRangeRef.current = overviewRange
+    if (!user) return
+    apiFetch<OverviewStats>(`/api/v1/overview?range=${overviewRange}`)
+      .then(setOverview)
+      .catch(() => {})
+  }, [overviewRange, user])
+
+  useEffect(() => {
+    const token = getToken()
+    if (!token) {
+      setCheckingAuth(false)
+      return
+    }
+    apiFetch<User>('/api/v1/auth/me')
+      .then((u) => {
+        setUser(u)
+      })
+      .catch(() => {
+        setToken('')
+        setUser(null)
+      })
+      .finally(() => setCheckingAuth(false))
+  }, [])
+
+  useEffect(() => {
+    if (!user) return
+    refreshAll()
+    const poll = setInterval(refreshAll, 10000)
+
+    let disposed = false
+    let ws: WebSocket | null = null
+    let reconnectTimer: number | null = null
+    let attempt = 0
+
+    const scheduleRefresh = () => {
+      if (wsDebounceRef.current !== null) return
+      wsDebounceRef.current = window.setTimeout(() => {
+        wsDebounceRef.current = null
+        refreshAll()
+      }, 1500)
+    }
+
+    const connect = () => {
+      if (disposed) return
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/live?token=${encodeURIComponent(getToken())}`)
+      ws.onopen = () => {
+        if (!disposed) {
+          attempt = 0
+          setWsConnected(true)
+        }
+      }
+      ws.onmessage = () => {
+        if (!disposed) scheduleRefresh()
+      }
+      ws.onclose = () => {
+        if (disposed) return
+        setWsConnected(false)
+        const delay = Math.min(30000, 1000 * 2 ** attempt)
+        attempt += 1
+        reconnectTimer = window.setTimeout(connect, delay)
+      }
+    }
+
+    connect()
+
+    return () => {
+      disposed = true
+      clearInterval(poll)
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer)
+      if (wsDebounceRef.current !== null) {
+        clearTimeout(wsDebounceRef.current)
+        wsDebounceRef.current = null
+      }
+      ws?.close()
+    }
+  }, [user, refreshAll])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setSearchOpen((prev) => !prev)
+      } else if (e.key === 'Escape') {
+        setSearchOpen(false)
+        setConnectOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const generateBootstrap = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setConnectError('')
+    try {
+      const trimmedNode = newNodeName.trim()
+      const res = await apiFetch<{
+        install_command: string
+        manual_command: string
+        token: string
+      }>('/api/v1/nodes/bootstrap-token', {
+        method: 'POST',
+        body: JSON.stringify({ node_name: trimmedNode }),
+      })
+      const detected = res.install_command.match(/https?:\/\/[^/\s]+/)?.[0] || window.location.origin
+      setPublicURLOverride(detected)
+      setEnrollData({ ...res, node_name: trimmedNode })
+    } catch (err: any) {
+      setConnectError(err?.message || 'Failed to generate enrollment token')
+    }
+  }
+
+  const effectivePublicURL = (publicURLOverride || window.location.origin).trim().replace(/\/+$/, '')
+  const dynamicInstallCmd = enrollData
+    ? `curl -sSL ${effectivePublicURL}/install.sh | sudo sh -s -- --server ${effectivePublicURL} --token ${enrollData.token}${
+        enrollData.node_name ? ` --node-name ${JSON.stringify(enrollData.node_name)}` : ''
+      }`
+    : ''
+  const dynamicManualCmd = enrollData
+    ? `nodos-agent --server ${effectivePublicURL} --token ${enrollData.token}${
+        enrollData.node_name ? ` --node-name ${JSON.stringify(enrollData.node_name)}` : ''
+      }`
+    : ''
+  const isLocalOnlyURL = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(effectivePublicURL)
+
+  if (checkingAuth) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-canvas text-sm text-ink-secondary">
+        Loading Nodos Control Plane...
+      </div>
+    )
+  }
+
+  if (!user) {
+    return <LoginPage onSuccess={(u) => setUser(u)} />
+  }
+
+  return (
+    <div className="min-h-screen bg-canvas pb-16">
+      <Navbar
+        activePage={page}
+        onNavigate={setPage}
+        onOpenConnectVPS={() => {
+          setEnrollData(null)
+          setConnectError('')
+          setNewNodeName('')
+          setConnectOpen(true)
+        }}
+        onOpenSearch={() => setSearchOpen(true)}
+        onLogout={() => {
+          setToken('')
+          setUser(null)
+        }}
+        wsConnected={wsConnected}
+        user={user}
+      />
+
+      <main className="mx-auto mt-8 max-w-[1440px] px-4 sm:px-6">
+        {page === 'overview' && (
+          <OverviewPage
+            stats={overview}
+            range={overviewRange}
+            onRangeChange={setOverviewRange}
+            onNavigate={setPage}
+            onRefresh={refreshAll}
+            onOpenConnectVPS={() => {
+              setEnrollData(null)
+              setConnectError('')
+              setConnectOpen(true)
+            }}
+          />
+        )}
+        {page === 'vps' && (
+          <VpsFleetPage
+            nodes={nodes}
+            onRefresh={refreshAll}
+            onOpenConnectVPS={() => {
+              setEnrollData(null)
+              setConnectError('')
+              setConnectOpen(true)
+            }}
+          />
+        )}
+        {page === 'projects' && (
+          <ProjectsPage projects={projects} nodes={nodes} onRefresh={refreshAll} />
+        )}
+        {page === 'docker' && (
+          <DockerPage containers={containers} nodes={nodes} onRefresh={refreshAll} />
+        )}
+        {page === 'databases' && (
+          <DatabasesPage
+            databases={databases}
+            nodes={nodes}
+            projects={projects}
+            onRefresh={refreshAll}
+          />
+        )}
+        {page === 'apis' && <ApisPage projects={projects} />}
+        {page === 'alerts' && <AlertsAuditPage />}
+      </main>
+
+      <CommandPalette
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        onNavigate={setPage}
+        nodes={nodes}
+        projects={projects}
+        containers={containers}
+        databases={databases}
+      />
+
+      {/* Connect VPS Modal */}
+      {connectOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-xl rounded-[28px] border border-hairline bg-canvas p-7 shadow-card-float">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-xl font-semibold text-ink-primary">Connect Linux VPS</h3>
+                <p className="mt-1 text-xs text-ink-secondary">
+                  Outbound-only connection via nodos-agent. No inbound firewall ports required.
+                </p>
+              </div>
+              <button
+                onClick={() => setConnectOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-[12px] bg-surface-tile text-ink-secondary hover:bg-hairline hover:text-ink-primary"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {!enrollData ? (
+              <form onSubmit={generateBootstrap} className="mt-5 space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-ink-secondary">
+                    VPS Node Name (optional, defaults to server hostname)
+                  </label>
+                  <input
+                    value={newNodeName}
+                    onChange={(e) => setNewNodeName(e.target.value)}
+                    placeholder="e.g. vps-sgp-prod-01"
+                    className="mt-1.5 w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
+                  />
+                </div>
+                {connectError && (
+                  <div className="rounded-[12px] border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    {connectError}
+                  </div>
+                )}
+                <button
+                  type="submit"
+                  className="w-full rounded-[14px] bg-vermilion py-3 text-sm font-semibold text-white"
+                >
+                  Generate One-Time Enrollment Command
+                </button>
+              </form>
+            ) : (
+              <div className="mt-5 space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-ink-secondary">
+                    Control Plane Public URL (reachable from target VPS)
+                  </label>
+                  <input
+                    value={publicURLOverride}
+                    onChange={(e) => setPublicURLOverride(e.target.value)}
+                    placeholder="https://nodos.yourdomain.com or http://203.0.113.10:8080"
+                    className="mt-1.5 w-full rounded-[14px] bg-surface-tile px-3.5 py-2 font-mono text-xs text-ink-primary"
+                  />
+                  {isLocalOnlyURL && (
+                    <div className="mt-2 rounded-[12px] border border-amber bg-amber/20 px-3 py-2 text-xs text-ink-primary">
+                      Remote VPS hosts cannot reach <code className="font-mono">127.0.0.1</code> or{' '}
+                      <code className="font-mono">localhost</code>. Replace the URL above with your reachable server IP/domain, or open a reverse SSH tunnel (<code className="font-mono">ssh -R 18080:127.0.0.1:18080 target-vps</code>) while keeping <code className="font-mono">127.0.0.1:18080</code>.
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-ink-secondary">
+                    <span>Option 1: Install as systemd service</span>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(dynamicInstallCmd)
+                        setCopiedCmd(true)
+                        setTimeout(() => setCopiedCmd(false), 1500)
+                      }}
+                      className="inline-flex items-center gap-1 font-medium text-vermilion"
+                    >
+                      {copiedCmd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedCmd ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <pre className="overflow-auto rounded-[16px] border border-hairline bg-surface-outer p-4 font-mono text-xs text-ink-primary">
+                    {dynamicInstallCmd}
+                  </pre>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 text-xs font-medium text-ink-secondary">
+                    Option 2: Run compiled nodos-agent binary directly
+                  </div>
+                  <pre className="overflow-auto rounded-[16px] border border-hairline bg-surface-outer p-4 font-mono text-xs text-ink-primary">
+                    {dynamicManualCmd}
+                  </pre>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+export default App
