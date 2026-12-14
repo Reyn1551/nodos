@@ -28,7 +28,7 @@ func Open(dbPath string) (*Store, error) {
 			return nil, err
 		}
 	}
-	dsn := dbPath + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	dsn := dbPath + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-2000)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(2097152)&_pragma=mmap_size(0)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -329,6 +329,8 @@ func (s *Store) PruneExpiredMetrics(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM api_metrics WHERE time < ?`, now.Add(-14*24*time.Hour)); err != nil {
 		return err
 	}
+	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, _ = s.db.ExecContext(ctx, `PRAGMA optimize`)
 	return nil
 }
 

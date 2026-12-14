@@ -115,10 +115,23 @@ func (s *Store) SaveMetricsBatch(ctx context.Context, nodeID string, batch proto
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE vps_nodes SET status = 'online', latest_metrics_json = ?, processes_json = ?, systemd_json = ?, cron_json = ?, last_seen_at = ? WHERE id = ?`,
-		mustJSON(batch.Host), mustJSON(batch.Processes), mustJSON(batch.Systemd), mustJSON(batch.CronJobs), now, nodeID,
-	); err != nil {
+	setClauses := []string{"status = 'online'", "latest_metrics_json = ?", "last_seen_at = ?"}
+	args := []any{mustJSON(batch.Host), now}
+	if batch.Processes != nil {
+		setClauses = append(setClauses, "processes_json = ?")
+		args = append(args, mustJSON(batch.Processes))
+	}
+	if batch.Systemd != nil {
+		setClauses = append(setClauses, "systemd_json = ?")
+		args = append(args, mustJSON(batch.Systemd))
+	}
+	if batch.CronJobs != nil {
+		setClauses = append(setClauses, "cron_json = ?")
+		args = append(args, mustJSON(batch.CronJobs))
+	}
+	args = append(args, nodeID)
+	updateQuery := "UPDATE vps_nodes SET " + strings.Join(setClauses, ", ") + " WHERE id = ?"
+	if _, err := tx.ExecContext(ctx, updateQuery, args...); err != nil {
 		return err
 	}
 
@@ -129,42 +142,44 @@ func (s *Store) SaveMetricsBatch(ctx context.Context, nodeID string, batch proto
 		return err
 	}
 
-	// Build project matching index from registered projects' containers list.
-	projectMap := map[string]string{}
-	pRows, err := tx.QueryContext(ctx, `SELECT id, containers_json FROM projects`)
-	if err == nil {
-		for pRows.Next() {
-			var pid, cJSON string
-			if pRows.Scan(&pid, &cJSON) == nil {
-				var names []string
-				_ = json.Unmarshal([]byte(cJSON), &names)
-				for _, cname := range names {
-					projectMap[strings.TrimPrefix(cname, "/")] = pid
+	if batch.Containers != nil {
+		// Build project matching index from registered projects' containers list.
+		projectMap := map[string]string{}
+		pRows, err := tx.QueryContext(ctx, `SELECT id, containers_json FROM projects`)
+		if err == nil {
+			for pRows.Next() {
+				var pid, cJSON string
+				if pRows.Scan(&pid, &cJSON) == nil {
+					var names []string
+					_ = json.Unmarshal([]byte(cJSON), &names)
+					for _, cname := range names {
+						projectMap[strings.TrimPrefix(cname, "/")] = pid
+					}
 				}
 			}
+			pRows.Close()
 		}
-		pRows.Close()
-	}
 
-	// Replace snapshot containers for this node cleanly.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM containers WHERE node_id = ?`, nodeID); err != nil {
-		return err
-	}
-	for _, c := range batch.Containers {
-		cleanName := strings.TrimPrefix(c.Name, "/")
-		pid := projectMap[cleanName]
-		if pid == "" && c.Labels != nil {
-			if p, ok := c.Labels["nodos.project"]; ok {
-				pid = p
-			}
-		}
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO containers (id, node_id, container_id, name, image, state, status, ports, cpu_pct, mem_used_mb, mem_limit_mb, net_rx_bps, net_tx_bps, restarts, project_id, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			uuid.NewString(), nodeID, c.ID, cleanName, c.Image, c.State, c.Status, c.Ports, c.CPUPct, c.MemUsedMB, c.MemLimit, c.NetRxBps, c.NetTxBps, c.Restarts, pid, now,
-		)
-		if err != nil {
+		// Replace snapshot containers for this node cleanly.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM containers WHERE node_id = ?`, nodeID); err != nil {
 			return err
+		}
+		for _, c := range batch.Containers {
+			cleanName := strings.TrimPrefix(c.Name, "/")
+			pid := projectMap[cleanName]
+			if pid == "" && c.Labels != nil {
+				if p, ok := c.Labels["nodos.project"]; ok {
+					pid = p
+				}
+			}
+			_, err := tx.ExecContext(ctx,
+				`INSERT INTO containers (id, node_id, container_id, name, image, state, status, ports, cpu_pct, mem_used_mb, mem_limit_mb, net_rx_bps, net_tx_bps, restarts, project_id, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				uuid.NewString(), nodeID, c.ID, cleanName, c.Image, c.State, c.Status, c.Ports, c.CPUPct, c.MemUsedMB, c.MemLimit, c.NetRxBps, c.NetTxBps, c.Restarts, pid, now,
+			)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
