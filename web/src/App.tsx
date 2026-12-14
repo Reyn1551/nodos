@@ -77,11 +77,11 @@ export function App() {
 
   useEffect(() => {
     overviewRangeRef.current = overviewRange
-    if (!user) return
+    if (!user || terminalNodeId) return
     apiFetch<OverviewStats>(`/api/v1/overview?range=${overviewRange}`)
       .then(setOverview)
       .catch(() => {})
-  }, [overviewRange, user])
+  }, [overviewRange, terminalNodeId, user])
 
   useEffect(() => {
     const token = getToken()
@@ -101,9 +101,16 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (!user) return
+    if (!user || terminalNodeId) return
     refreshAll()
-    const poll = setInterval(refreshAll, 10000)
+    const poll = setInterval(() => {
+      if (!document.hidden) refreshAll()
+    }, 15000)
+
+    const onVisibility = () => {
+      if (!document.hidden) refreshAll()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
 
     let disposed = false
     let ws: WebSocket | null = null
@@ -111,11 +118,11 @@ export function App() {
     let attempt = 0
 
     const scheduleRefresh = () => {
-      if (wsDebounceRef.current !== null) return
+      if (document.hidden || wsDebounceRef.current !== null) return
       wsDebounceRef.current = window.setTimeout(() => {
         wsDebounceRef.current = null
-        refreshAll()
-      }, 1500)
+        if (!document.hidden) refreshAll()
+      }, 5000)
     }
 
     const connect = () => {
@@ -145,6 +152,7 @@ export function App() {
     return () => {
       disposed = true
       clearInterval(poll)
+      document.removeEventListener('visibilitychange', onVisibility)
       if (reconnectTimer !== null) clearTimeout(reconnectTimer)
       if (wsDebounceRef.current !== null) {
         clearTimeout(wsDebounceRef.current)
@@ -152,7 +160,7 @@ export function App() {
       }
       ws?.close()
     }
-  }, [user, refreshAll])
+  }, [user, terminalNodeId, refreshAll])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
