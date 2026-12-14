@@ -16,11 +16,15 @@ services:
       NODOS_ALLOWED_ORIGINS: "${NODOS_ALLOWED_ORIGINS:-}"
       NODOS_ALLOW_PRIVATE_TARGETS: "${NODOS_ALLOW_PRIVATE_TARGETS:-false}"
       NODOS_PUBLIC_URL: "${NODOS_PUBLIC_URL:-}"
+      GOMEMLIMIT: "${NODOS_SERVER_MEM_LIMIT:-24MiB}"
+      GOGC: "${NODOS_GOGC:-50}"
     volumes:
       - nodos_data:/data
     read_only: true
+    mem_limit: 96m
+    cpus: 0.5
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
+      - /tmp:rw,noexec,nosuid,size=16m
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -51,6 +55,10 @@ services:
       NODOS_HOST_PROC: "/host/proc"
       NODOS_HOST_CGROUP: "/host/cgroup"
       NODOS_HOST_OS_RELEASE: "/host/etc/os-release"
+      GOMEMLIMIT: "${NODOS_AGENT_MEM_LIMIT:-12MiB}"
+      GOGC: "${NODOS_GOGC:-50}"
+    mem_limit: 48m
+    cpus: 0.25
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /proc:/host/proc:ro

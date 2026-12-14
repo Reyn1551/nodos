@@ -339,10 +339,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment="GOMEMLIMIT=12MiB" "GOGC=50"
 ExecStart=$BIN_PATH --config /etc/nodos/agent.json
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
+MemoryMax=48M
 
 [Install]
 WantedBy=multi-user.target

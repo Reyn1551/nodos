@@ -25,6 +25,7 @@ RUN apk add --no-cache ca-certificates tzdata docker-cli docker-cli-compose git 
     && mkdir -p /var/lib/nodos /var/backups/nodos \
     && chmod 0750 /var/lib/nodos /var/backups/nodos
 COPY --from=go-builder /out/nodos-agent /usr/local/bin/nodos-agent
+ENV GOMEMLIMIT=12MiB GOGC=50
 VOLUME ["/var/lib/nodos", "/var/backups/nodos"]
 ENTRYPOINT ["/usr/local/bin/nodos-agent"]
 
@@ -40,7 +41,7 @@ COPY --from=go-builder /out/nodos-server /usr/local/bin/nodos-server
 COPY --from=go-builder /out/nodos-agent-linux-amd64 /opt/nodos-downloads/nodos-agent-linux-amd64
 COPY --from=go-builder /out/nodos-agent-linux-arm64 /opt/nodos-downloads/nodos-agent-linux-arm64
 RUN chmod 0755 /opt/nodos-downloads/nodos-agent-linux-*
-ENV NODOS_AGENT_BIN_DIR=/opt/nodos-downloads
+ENV NODOS_AGENT_BIN_DIR=/opt/nodos-downloads GOMEMLIMIT=24MiB GOGC=50
 USER nodos
 EXPOSE 8080
 VOLUME ["/data"]
