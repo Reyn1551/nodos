@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -23,6 +24,13 @@ func main() {
 	addr := flag.String("addr", envOr("NODOS_ADDR", ":8080"), "HTTP listen address")
 	dataDir := flag.String("data-dir", envOr("NODOS_DATA_DIR", "./data"), "Directory for SQLite DB and master key")
 	flag.Parse()
+
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(24 << 20)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 

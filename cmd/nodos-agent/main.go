@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/reynboo/nodos/agent/client"
@@ -20,6 +21,13 @@ func main() {
 	configPath := flag.String("config", "./data/agent.json", "Path to persistent agent credentials JSON")
 	enrollOnly := flag.Bool("enroll-only", false, "Enroll, save config, and exit")
 	flag.Parse()
+
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(12 << 20)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
