@@ -34,26 +34,45 @@ type AgentConfig struct {
 }
 
 type Runner struct {
-	cfg        AgentConfig
-	configPath string
-	version    string
-	log        *slog.Logger
-	host       *collector.HostCollector
-	docker     *collector.DockerCollector
+	cfg             AgentConfig
+	configPath      string
+	version         string
+	log             *slog.Logger
+	host            *collector.HostCollector
+	docker          *collector.DockerCollector
+	metricsInterval time.Duration
 
 	writeMu    sync.Mutex
 	bufMu      sync.Mutex
 	offlineBuf []protocol.Envelope
+
+	cacheMu             sync.Mutex
+	lastProcAt          time.Time
+	lastDockerAt        time.Time
+	lastSystemdAt       time.Time
+	lastCronAt          time.Time
+	cachedDockerStatus  string
+	cachedSystemdStatus string
 }
 
 func NewRunner(cfg AgentConfig, configPath, version string, log *slog.Logger) *Runner {
+	interval := 10 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("NODOS_METRICS_INTERVAL_SEC")); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil {
+			if sec < 5 {
+				sec = 5
+			}
+			interval = time.Duration(sec) * time.Second
+		}
+	}
 	return &Runner{
-		cfg:        cfg,
-		configPath: configPath,
-		version:    version,
-		log:        log,
-		host:       collector.NewHostCollector(),
-		docker:     collector.NewDockerCollector(""),
+		cfg:             cfg,
+		configPath:      configPath,
+		version:         version,
+		log:             log,
+		host:            collector.NewHostCollector(),
+		docker:          collector.NewDockerCollector(""),
+		metricsInterval: interval,
 	}
 }
 
@@ -119,7 +138,13 @@ func Enroll(ctx context.Context, serverURL, token, nodeName string) (AgentConfig
 	}, nil
 }
 
-const maxOfflineMetricsBuffer = 200
+const (
+	maxOfflineMetricsBuffer = 60
+	dockerSampleInterval    = 20 * time.Second
+	processSampleInterval   = 30 * time.Second
+	systemdSampleInterval   = 60 * time.Second
+	cronSampleInterval      = 60 * time.Second
+)
 
 func (r *Runner) Run(ctx context.Context) {
 	backoff := time.Second
@@ -181,21 +206,22 @@ func (r *Runner) connectAndServe(ctx context.Context) error {
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
 	defer sessionCancel()
 
-	// Send initial heartbeat, flush buffered offline metrics, and push current snapshot.
-	if err := r.sendHeartbeat(sessionCtx, conn); err != nil {
-		return err
-	}
+	// Flush offline metrics first so the fresh live snapshot becomes latest, then send heartbeat.
+	r.invalidateCache("all")
 	if err := r.flushOfflineMetrics(sessionCtx, conn); err != nil {
 		return err
 	}
 	if err := r.sendMetrics(sessionCtx, conn); err != nil {
 		return err
 	}
+	if err := r.sendHeartbeat(sessionCtx, conn); err != nil {
+		return err
+	}
 
 	// Periodic heartbeat and metric pushers
 	go func() {
-		hbTicker := time.NewTicker(15 * time.Second)
-		metTicker := time.NewTicker(5 * time.Second)
+		hbTicker := time.NewTicker(30 * time.Second)
+		metTicker := time.NewTicker(r.metricsInterval)
 		defer hbTicker.Stop()
 		defer metTicker.Stop()
 		for {
@@ -238,10 +264,34 @@ func (r *Runner) connectAndServe(ctx context.Context) error {
 	}
 }
 
+func (r *Runner) invalidateCache(kind string) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	switch kind {
+	case "docker":
+		r.lastDockerAt = time.Time{}
+	case "systemd":
+		r.lastSystemdAt = time.Time{}
+	case "all":
+		r.lastProcAt = time.Time{}
+		r.lastDockerAt = time.Time{}
+		r.lastSystemdAt = time.Time{}
+		r.lastCronAt = time.Time{}
+	}
+}
+
 func (r *Runner) sendHeartbeat(ctx context.Context, conn *websocket.Conn) error {
 	hostname, _ := os.Hostname()
-	_, dockerSt := r.docker.ListContainers(ctx)
-	_, systemdSt := collector.SampleSystemdUnits(ctx, 1)
+	r.cacheMu.Lock()
+	dockerSt := r.cachedDockerStatus
+	systemdSt := r.cachedSystemdStatus
+	r.cacheMu.Unlock()
+	if dockerSt == "" {
+		dockerSt = "unknown"
+	}
+	if systemdSt == "" {
+		systemdSt = "unknown"
+	}
 	hb := protocol.HeartbeatPayload{
 		Hostname:      hostname,
 		AgentVersion:  r.version,
@@ -253,15 +303,47 @@ func (r *Runner) sendHeartbeat(ctx context.Context, conn *websocket.Conn) error 
 }
 
 func (r *Runner) sampleMetricsPayload(ctx context.Context) protocol.MetricsBatchPayload {
-	containers, _ := r.docker.ListContainers(ctx)
-	systemdUnits, _ := collector.SampleSystemdUnits(ctx, 25)
-	return protocol.MetricsBatchPayload{
-		Host:       r.host.SampleHost(),
-		Processes:  r.host.SampleProcesses(15),
-		Containers: containers,
-		Systemd:    systemdUnits,
-		CronJobs:   collector.SampleCronJobs(ctx),
+	now := time.Now()
+	r.cacheMu.Lock()
+	needDocker := r.lastDockerAt.IsZero() || now.Sub(r.lastDockerAt) >= dockerSampleInterval
+	needProc := r.lastProcAt.IsZero() || now.Sub(r.lastProcAt) >= processSampleInterval
+	needSystemd := r.lastSystemdAt.IsZero() || now.Sub(r.lastSystemdAt) >= systemdSampleInterval
+	needCron := r.lastCronAt.IsZero() || now.Sub(r.lastCronAt) >= cronSampleInterval
+	r.cacheMu.Unlock()
+
+	payload := protocol.MetricsBatchPayload{
+		Host: r.host.SampleHost(),
 	}
+
+	if needDocker {
+		containers, dockerSt := r.docker.ListContainers(ctx)
+		payload.Containers = containers
+		r.cacheMu.Lock()
+		r.lastDockerAt = now
+		r.cachedDockerStatus = dockerSt
+		r.cacheMu.Unlock()
+	}
+	if needProc {
+		payload.Processes = r.host.SampleProcesses(15)
+		r.cacheMu.Lock()
+		r.lastProcAt = now
+		r.cacheMu.Unlock()
+	}
+	if needSystemd {
+		systemdUnits, systemdSt := collector.SampleSystemdUnits(ctx, 25)
+		payload.Systemd = systemdUnits
+		r.cacheMu.Lock()
+		r.lastSystemdAt = now
+		r.cachedSystemdStatus = systemdSt
+		r.cacheMu.Unlock()
+	}
+	if needCron {
+		payload.CronJobs = collector.SampleCronJobs(ctx)
+		r.cacheMu.Lock()
+		r.lastCronAt = now
+		r.cacheMu.Unlock()
+	}
+	return payload
 }
 
 func (r *Runner) sendMetrics(ctx context.Context, conn *websocket.Conn) error {
@@ -354,6 +436,7 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 			resp.Error = err.Error()
 			return resp
 		}
+		r.invalidateCache("docker")
 		resp.Success = true
 		resp.Stdout = fmt.Sprintf("docker %s on %s succeeded", req.Args["op"], req.Target)
 
@@ -382,6 +465,9 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 			resp.Error = err.Error()
 			return resp
 		}
+		if req.Args["apply"] == "true" {
+			r.invalidateCache("docker")
+		}
 		resp.Success = true
 
 	case "systemd_action":
@@ -391,6 +477,7 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 			resp.Error = err.Error()
 			return resp
 		}
+		r.invalidateCache("systemd")
 		resp.Success = true
 
 	case "systemd_logs":
@@ -504,6 +591,7 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 			resp.Error = err.Error()
 			return resp
 		}
+		r.invalidateCache("docker")
 		resp.Success = true
 
 	default:

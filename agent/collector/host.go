@@ -130,7 +130,8 @@ func (c *HostCollector) SampleProcesses(limit int) []protocol.ProcessInfo {
 		return nil
 	}
 
-	out := make([]protocol.ProcessInfo, 0, 64)
+	out := make([]protocol.ProcessInfo, 0, 32)
+	pageSize := uint64(os.Getpagesize())
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -156,7 +157,10 @@ func (c *HostCollector) SampleProcesses(limit int) []protocol.ProcessInfo {
 			continue
 		}
 		rssPages, _ := strconv.ParseUint(fields[21], 10, 64)
-		memBytes := rssPages * uint64(os.Getpagesize())
+		if rssPages == 0 {
+			continue
+		}
+		memBytes := rssPages * pageSize
 		memMB := float64(memBytes) / (1024 * 1024)
 
 		var cpuApprox float64

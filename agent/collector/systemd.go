@@ -3,9 +3,11 @@ package collector
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"time"
@@ -87,11 +89,39 @@ func SystemdLogs(ctx context.Context, unit string, lines string) (string, error)
 func SampleCronJobs(ctx context.Context) []protocol.CronJob {
 	jobs := make([]protocol.CronJob, 0)
 
-	// Read current user crontab
-	cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	if out, err := exec.CommandContext(cmdCtx, "crontab", "-l").Output(); err == nil {
-		jobs = append(jobs, parseCrontab(string(out), "current-user", "crontab -l")...)
+	// Prefer direct spool file read when running as root or readable by user to avoid crontab -l journald spam.
+	username := ""
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		username = u.Username
+	} else if envUser := strings.TrimSpace(os.Getenv("USER")); envUser != "" {
+		username = envUser
+	} else if os.Geteuid() == 0 {
+		username = "root"
+	}
+
+	spoolHandled := false
+	if username != "" {
+		for _, dir := range []string{"/var/spool/cron/crontabs", "/var/spool/cron"} {
+			p := filepath.Join(dir, username)
+			if raw, err := os.ReadFile(p); err == nil {
+				jobs = append(jobs, parseCrontab(string(raw), username, p)...)
+				spoolHandled = true
+				break
+			} else if errors.Is(err, os.ErrNotExist) && os.Geteuid() == 0 {
+				if info, derr := os.Stat(dir); derr == nil && info.IsDir() {
+					spoolHandled = true
+					break
+				}
+			}
+		}
+	}
+
+	if !spoolHandled {
+		cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(cmdCtx, "crontab", "-l").Output(); err == nil {
+			jobs = append(jobs, parseCrontab(string(out), "current-user", "crontab -l")...)
+		}
 	}
 
 	// Read /etc/cron.d/*
