@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -86,7 +88,7 @@ func (l *Limiter) evictExpiredLocked(now time.Time) {
 // Middleware enforces IP-based rate limits before expensive auth or ingestion handlers run.
 func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := extractClientIP(r)
+		ip := ExtractClientIP(r)
 		allowed, retry := l.Allow(ip)
 		if !allowed {
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
@@ -101,13 +103,27 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-func extractClientIP(r *http.Request) string {
+// ExtractClientIP resolves the caller IP, trusting Cloudflare/proxy headers only when the TCP peer is loopback.
+func ExtractClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
+	if err != nil || host == "" {
+		host = r.RemoteAddr
 	}
-	if r.RemoteAddr != "" {
-		return r.RemoteAddr
+	if addr, perr := netip.ParseAddr(strings.TrimSpace(host)); perr == nil && addr.IsLoopback() {
+		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+			if parsed, err := netip.ParseAddr(cfIP); err == nil {
+				return parsed.Unmap().String()
+			}
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if parsed, err := netip.ParseAddr(first); err == nil {
+				return parsed.Unmap().String()
+			}
+		}
+	}
+	if host != "" {
+		return host
 	}
 	return "unknown"
 }

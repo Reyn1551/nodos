@@ -70,15 +70,24 @@ func (s *Server) Router() http.Handler {
 	// Project SDK high-throughput telemetry ingestion (authenticated by X-Nodos-Key)
 	r.With(ingestLimiter.Middleware).Post("/api/v1/ingest/telemetry", s.handleTelemetryIngest)
 
-	// Public auth endpoint (rate-limited)
+	// Public auth endpoints (rate-limited)
 	r.With(loginLimiter.Middleware).Post("/api/v1/auth/login", s.handleLogin)
+	r.With(loginLimiter.Middleware).Post("/api/v1/auth/login/totp", s.handleLoginTOTP)
+
+	// WebSocket live stream (accepts short-lived ws_live ticket or session token)
+	r.With(auth.WSMiddleware(s.tm)).Get("/ws/live", s.hub.HandleLiveWS)
 
 	// Protected user routes
 	r.Group(func(pr chi.Router) {
 		pr.Use(auth.Middleware(s.tm))
 
-		pr.Get("/ws/live", s.hub.HandleLiveWS)
 		pr.Get("/api/v1/auth/me", s.handleMe)
+		pr.Post("/api/v1/auth/ws-ticket", s.handleWSTicket)
+		pr.Get("/api/v1/auth/totp/status", s.handleTOTPStatus)
+		pr.Post("/api/v1/auth/totp/setup", s.handleTOTPSetup)
+		pr.Post("/api/v1/auth/totp/enable", s.handleTOTPEnable)
+		pr.Post("/api/v1/auth/totp/disable", s.handleTOTPDisable)
+		pr.Post("/api/v1/auth/password", s.handleChangePassword)
 		pr.Get("/api/v1/audit-logs", s.handleListAuditLogs)
 		pr.Get("/api/v1/overview", s.handleOverview)
 
@@ -192,6 +201,9 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		w.Header().Set(
 			"Content-Security-Policy",
 			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none';",

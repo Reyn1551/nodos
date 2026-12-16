@@ -393,6 +393,15 @@ func TestSSRFAndRBACAndDeployLock(t *testing.T) {
 		t.Fatalf("expected owner to pass shell_exec RBAC gate, got %d (%s)", ownerCmdRR.Code, ownerCmdRR.Body.String())
 	}
 
+	for _, unsafeCmd := range []string{"reboot", "sudo shutdown -h now", "rm -rf /", "systemctl poweroff"} {
+		unsafeRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+enrRes.NodeID+"/command", ownerTok, nil, map[string]any{
+			"action": "shell_exec", "target": unsafeCmd,
+		})
+		if unsafeRR.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for unsafe shell_exec %q, got %d (%s)", unsafeCmd, unsafeRR.Code, unsafeRR.Body.String())
+		}
+	}
+
 	// 3. Deployment concurrency lock returns 409 Conflict when deploy is active
 	release, locked := srv.acquireDeployLock(projRes.Project.ID, "production")
 	if !locked {
@@ -482,5 +491,112 @@ func TestInstallScriptAgentDownloadsAndOverviewRanges(t *testing.T) {
 		if ov.LatencyTrendMs == nil || len(ov.LatencyTrendMs) != 0 {
 			t.Fatalf("expected empty non-null latency_trend_ms for range=%s, got %#v", r, ov.LatencyTrendMs)
 		}
+	}
+}
+
+func TestTOTP2FAAndScopedWSTicketAndHSTS(t *testing.T) {
+	handler, _ := setupTestServer(t)
+
+	loginRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"X-Forwarded-Proto": "https",
+	}, map[string]string{
+		"email": "admin@nodos.local", "password": "nodos-admin-123",
+	})
+	if loginRR.Code != http.StatusOK {
+		t.Fatalf("login failed: %d", loginRR.Code)
+	}
+	if hsts := loginRR.Header().Get("Strict-Transport-Security"); hsts == "" {
+		t.Fatal("expected Strict-Transport-Security header when X-Forwarded-Proto=https")
+	}
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(loginRR.Body.Bytes(), &loginRes)
+
+	// 1. Setup & enable TOTP
+	setupRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/totp/setup", loginRes.Token, nil, nil)
+	if setupRR.Code != http.StatusOK {
+		t.Fatalf("totp setup failed: %d (%s)", setupRR.Code, setupRR.Body.String())
+	}
+	var setupRes struct {
+		Secret     string `json:"secret"`
+		OtpauthURI string `json:"otpauth_uri"`
+	}
+	_ = json.Unmarshal(setupRR.Body.Bytes(), &setupRes)
+	if setupRes.Secret == "" || setupRes.OtpauthURI == "" {
+		t.Fatalf("expected non-empty totp secret and uri, got %+v", setupRes)
+	}
+
+	code, err := auth.GenerateTOTPCode(setupRes.Secret, time.Now())
+	if err != nil {
+		t.Fatalf("generate totp code: %v", err)
+	}
+	enableRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/totp/enable", loginRes.Token, nil, map[string]string{
+		"otp": code,
+	})
+	if enableRR.Code != http.StatusOK {
+		t.Fatalf("totp enable failed: %d (%s)", enableRR.Code, enableRR.Body.String())
+	}
+
+	// 2. Password login now returns requires_totp + scoped challenge_token
+	step1RR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
+		"email": "admin@nodos.local", "password": "nodos-admin-123",
+	})
+	if step1RR.Code != http.StatusOK {
+		t.Fatalf("step1 login failed: %d", step1RR.Code)
+	}
+	var step1Res struct {
+		RequiresTOTP   bool   `json:"requires_totp"`
+		ChallengeToken string `json:"challenge_token"`
+		Token          string `json:"token"`
+	}
+	_ = json.Unmarshal(step1RR.Body.Bytes(), &step1Res)
+	if !step1Res.RequiresTOTP || step1Res.ChallengeToken == "" || step1Res.Token != "" {
+		t.Fatalf("expected 2FA challenge without session token, got %+v", step1Res)
+	}
+
+	// Challenge token must NOT access REST API endpoints
+	bypassRR := doReq(t, handler, http.MethodGet, "/api/v1/nodes", step1Res.ChallengeToken, nil, nil)
+	if bypassRR.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when using totp_pending token on /api/v1/nodes, got %d", bypassRR.Code)
+	}
+
+	// Complete 2FA login
+	step2RR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login/totp", "", nil, map[string]string{
+		"challenge_token": step1Res.ChallengeToken,
+		"otp":             code,
+	})
+	if step2RR.Code != http.StatusOK {
+		t.Fatalf("step2 totp login failed: %d (%s)", step2RR.Code, step2RR.Body.String())
+	}
+	var step2Res struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(step2RR.Body.Bytes(), &step2Res)
+	if step2Res.Token == "" {
+		t.Fatal("expected session token after valid TOTP verification")
+	}
+
+	// 3. WS ticket is valid ONLY for /ws/live, never for REST API routes
+	ticketRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/ws-ticket", step2Res.Token, nil, nil)
+	if ticketRR.Code != http.StatusOK {
+		t.Fatalf("ws-ticket failed: %d (%s)", ticketRR.Code, ticketRR.Body.String())
+	}
+	var ticketRes struct {
+		Ticket string `json:"ticket"`
+	}
+	_ = json.Unmarshal(ticketRR.Body.Bytes(), &ticketRes)
+	wsScopeCheck := doReq(t, handler, http.MethodGet, "/api/v1/nodes", ticketRes.Ticket, nil, nil)
+	if wsScopeCheck.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when using ws_live ticket on REST route, got %d", wsScopeCheck.Code)
+	}
+
+	// 4. Disable TOTP
+	disableRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/totp/disable", step2Res.Token, nil, map[string]string{
+		"password": "nodos-admin-123",
+		"otp":      code,
+	})
+	if disableRR.Code != http.StatusOK {
+		t.Fatalf("totp disable failed: %d (%s)", disableRR.Code, disableRR.Body.String())
 	}
 }

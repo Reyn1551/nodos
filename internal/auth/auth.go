@@ -22,12 +22,19 @@ type contextKey string
 
 const userContextKey contextKey = "nodos_user"
 
+const (
+	ScopeSession     = "session"
+	ScopeTOTPPending = "totp_pending"
+	ScopeWSLive      = "ws_live"
+)
+
 // Claims holds verified user session claims.
 type Claims struct {
 	UserID string `json:"uid"`
 	Email  string `json:"email"`
 	Name   string `json:"name"`
 	Role   string `json:"role"`
+	Scope  string `json:"scope,omitempty"`
 	Exp    int64  `json:"exp"`
 }
 
@@ -77,11 +84,16 @@ func NewTokenManager(secret []byte) *TokenManager {
 }
 
 func (m *TokenManager) SignToken(userID, email, name, role string, ttl time.Duration) (string, error) {
+	return m.SignScopedToken(userID, email, name, role, ScopeSession, ttl)
+}
+
+func (m *TokenManager) SignScopedToken(userID, email, name, role, scope string, ttl time.Duration) (string, error) {
 	claims := Claims{
 		UserID: userID,
 		Email:  email,
 		Name:   name,
 		Role:   role,
+		Scope:  scope,
 		Exp:    time.Now().Add(ttl).Unix(),
 	}
 	raw, err := json.Marshal(claims)
@@ -145,8 +157,17 @@ func ExtractToken(r *http.Request) string {
 	return ""
 }
 
-// Middleware enforces valid user session authentication on HTTP and WebSocket routes.
+// Middleware enforces valid user session authentication on HTTP routes.
 func Middleware(tm *TokenManager) func(http.Handler) http.Handler {
+	return middlewareWithScopes(tm, false)
+}
+
+// WSMiddleware allows either full session tokens or short-lived ws_live tickets on WebSocket routes.
+func WSMiddleware(tm *TokenManager) func(http.Handler) http.Handler {
+	return middlewareWithScopes(tm, true)
+}
+
+func middlewareWithScopes(tm *TokenManager, allowWSLive bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tok := ExtractToken(r)
@@ -157,6 +178,12 @@ func Middleware(tm *TokenManager) func(http.Handler) http.Handler {
 			claims, err := tm.VerifyToken(tok)
 			if err != nil {
 				writeAuthErr(w, http.StatusUnauthorized, "invalid or expired session")
+				return
+			}
+			isSession := claims.Scope == "" || claims.Scope == ScopeSession
+			isWSTicket := allowWSLive && claims.Scope == ScopeWSLive
+			if !isSession && !isWSTicket {
+				writeAuthErr(w, http.StatusUnauthorized, "invalid token scope")
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), claims)))

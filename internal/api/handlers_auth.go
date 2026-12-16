@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/reynboo/nodos/internal/auth"
+	"github.com/reynboo/nodos/internal/ratelimit"
+	"github.com/reynboo/nodos/internal/store"
 )
 
 // dummyScryptHash prevents user enumeration via scrypt timing side-channel when an email is absent.
@@ -18,6 +20,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
+		OTP      string `json:"otp"`
 	}
 	if err := decodeJSONLimit(w, r, &req, 64*1024); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request payload")
@@ -38,21 +41,227 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid email or password")
 		return
 	}
+
+	if u.TOTPEnabled {
+		if strings.TrimSpace(req.OTP) == "" {
+			challenge, err := s.tm.SignScopedToken(u.ID, u.Email, u.Name, u.Role, auth.ScopeTOTPPending, 5*time.Minute)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to create 2FA challenge")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"requires_totp":   true,
+				"challenge_token": challenge,
+			})
+			return
+		}
+		secret, err := s.vault.Decrypt(u.TOTPSecretEnc)
+		if err != nil || !auth.VerifyTOTPCode(secret, req.OTP, time.Now()) {
+			writeError(w, http.StatusUnauthorized, "invalid authenticator code")
+			return
+		}
+	}
+
+	s.issueSessionResponse(w, r, u, "auth.login", "Successful login")
+}
+
+func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ChallengeToken string `json:"challenge_token"`
+		OTP            string `json:"otp"`
+	}
+	if err := decodeJSONLimit(w, r, &req, 16*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	claims, err := s.tm.VerifyToken(strings.TrimSpace(req.ChallengeToken))
+	if err != nil || claims.Scope != auth.ScopeTOTPPending {
+		writeError(w, http.StatusUnauthorized, "invalid or expired 2FA challenge")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), claims.UserID)
+	if err != nil || !u.TOTPEnabled {
+		writeError(w, http.StatusUnauthorized, "2FA is not enabled for this account")
+		return
+	}
+	secret, err := s.vault.Decrypt(u.TOTPSecretEnc)
+	if err != nil || !auth.VerifyTOTPCode(secret, req.OTP, time.Now()) {
+		writeError(w, http.StatusUnauthorized, "invalid authenticator code")
+		return
+	}
+	s.issueSessionResponse(w, r, u, "auth.login_totp", "Successful 2FA login")
+}
+
+func (s *Server) issueSessionResponse(w http.ResponseWriter, r *http.Request, u *store.User, auditAction, auditMsg string) {
 	token, err := s.tm.SignToken(u.ID, u.Email, u.Name, u.Role, 24*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create session")
 		return
 	}
-	_ = s.store.AppendAuditLog(r.Context(), u.ID, u.Email, r.RemoteAddr, "auth.login", "user", u.ID, "Successful login")
+	_ = s.store.AppendAuditLog(r.Context(), u.ID, u.Email, ratelimit.ExtractClientIP(r), auditAction, "user", u.ID, auditMsg)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token": token,
 		"user": map[string]any{
-			"id":    u.ID,
-			"email": u.Email,
-			"name":  u.Name,
-			"role":  u.Role,
+			"id":           u.ID,
+			"email":        u.Email,
+			"name":         u.Name,
+			"role":         u.Role,
+			"totp_enabled": u.TOTPEnabled,
 		},
 	})
+}
+
+func (s *Server) handleWSTicket(w http.ResponseWriter, r *http.Request) {
+	claims := auth.UserFromContext(r.Context())
+	if claims == nil {
+		writeError(w, http.StatusUnauthorized, "not authenticated")
+		return
+	}
+	ticket, err := s.tm.SignScopedToken(claims.UserID, claims.Email, claims.Name, claims.Role, auth.ScopeWSLive, 30*time.Second)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to issue websocket ticket")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"ticket": ticket})
+}
+
+func (s *Server) handleTOTPStatus(w http.ResponseWriter, r *http.Request) {
+	claims := auth.UserFromContext(r.Context())
+	u, err := s.store.GetUserByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": u.TOTPEnabled})
+}
+
+func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
+	claims := auth.UserFromContext(r.Context())
+	u, err := s.store.GetUserByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if u.TOTPEnabled {
+		writeError(w, http.StatusConflict, "2FA is already enabled; disable it first")
+		return
+	}
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate TOTP secret")
+		return
+	}
+	enc, err := s.vault.Encrypt(secret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encrypt TOTP secret")
+		return
+	}
+	if err := s.store.UpdateUserTOTP(r.Context(), u.ID, enc, false); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to save pending TOTP secret")
+		return
+	}
+	uri := auth.BuildTOTPURI("Nodos", u.Email, secret)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"secret":      secret,
+		"otpauth_uri": uri,
+	})
+}
+
+func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
+	claims := auth.UserFromContext(r.Context())
+	var req struct {
+		OTP string `json:"otp"`
+	}
+	if err := decodeJSONLimit(w, r, &req, 16*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), claims.UserID)
+	if err != nil || u.TOTPSecretEnc == "" {
+		writeError(w, http.StatusBadRequest, "run 2FA setup first")
+		return
+	}
+	secret, err := s.vault.Decrypt(u.TOTPSecretEnc)
+	if err != nil || !auth.VerifyTOTPCode(secret, req.OTP, time.Now()) {
+		writeError(w, http.StatusBadRequest, "invalid authenticator code")
+		return
+	}
+	if err := s.store.UpdateUserTOTP(r.Context(), u.ID, u.TOTPSecretEnc, true); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to enable 2FA")
+		return
+	}
+	s.audit(r, "auth.totp_enabled", "user", u.ID, "Enabled TOTP 2FA")
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": true})
+}
+
+func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
+	claims := auth.UserFromContext(r.Context())
+	var req struct {
+		Password string `json:"password"`
+		OTP      string `json:"otp"`
+	}
+	if err := decodeJSONLimit(w, r, &req, 16*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if !auth.VerifyPassword(req.Password, u.PasswordHash) {
+		writeError(w, http.StatusUnauthorized, "invalid password")
+		return
+	}
+	if u.TOTPEnabled {
+		secret, err := s.vault.Decrypt(u.TOTPSecretEnc)
+		if err != nil || !auth.VerifyTOTPCode(secret, req.OTP, time.Now()) {
+			writeError(w, http.StatusUnauthorized, "invalid authenticator code")
+			return
+		}
+	}
+	if err := s.store.UpdateUserTOTP(r.Context(), u.ID, "", false); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to disable 2FA")
+		return
+	}
+	s.audit(r, "auth.totp_disabled", "user", u.ID, "Disabled TOTP 2FA")
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": false})
+}
+
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	claims := auth.UserFromContext(r.Context())
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decodeJSONLimit(w, r, &req, 16*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	if len(req.NewPassword) < 10 || len(req.NewPassword) > 1024 {
+		writeError(w, http.StatusBadRequest, "new password must be between 10 and 1024 characters")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if !auth.VerifyPassword(req.CurrentPassword, u.PasswordHash) {
+		writeError(w, http.StatusUnauthorized, "current password is incorrect")
+		return
+	}
+	hash, err := auth.HashPassword(req.NewPassword)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to hash new password")
+		return
+	}
+	if err := s.store.UpdateUserPassword(r.Context(), u.ID, hash); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update password")
+		return
+	}
+	s.audit(r, "auth.password_changed", "user", u.ID, "Updated account password")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +290,7 @@ func (s *Server) audit(r *http.Request, action, resType, resID, details string) 
 		uid = claims.UserID
 		email = claims.Email
 	}
-	_ = s.store.AppendAuditLog(r.Context(), uid, email, r.RemoteAddr, action, resType, resID, details)
+	_ = s.store.AppendAuditLog(r.Context(), uid, email, ratelimit.ExtractClientIP(r), action, resType, resID, details)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

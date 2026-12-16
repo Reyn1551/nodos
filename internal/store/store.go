@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS users (
 	name TEXT NOT NULL,
 	password_hash TEXT NOT NULL,
 	role TEXT NOT NULL,
+	totp_secret_enc TEXT NOT NULL DEFAULT '',
+	totp_enabled INTEGER NOT NULL DEFAULT 0,
 	created_at DATETIME NOT NULL
 );
 
@@ -316,8 +318,39 @@ CREATE INDEX IF NOT EXISTS idx_deployments_project_created ON deployments(projec
 CREATE INDEX IF NOT EXISTS idx_db_backups_db_created ON db_backups(database_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_error_groups_project_seen ON error_groups(project_id, last_seen_at DESC);
 `
-	_, err := s.db.Exec(ddl)
-	return err
+	if _, err := s.db.Exec(ddl); err != nil {
+		return err
+	}
+	return s.ensureUserTOTPColumns()
+}
+
+func (s *Store) ensureUserTOTPColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(users)`)
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			cols[name] = true
+		}
+	}
+	rows.Close()
+	if !cols["totp_secret_enc"] {
+		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !cols["totp_enabled"] {
+		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PruneExpiredMetrics deletes aged time-series rows outside the hot ingestion path.
@@ -385,14 +418,50 @@ func (s *Store) seedDefaults() error {
 
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {
 	var u User
+	var totpEn int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, email, name, password_hash, role, created_at FROM users WHERE email = ?`,
+		`SELECT id, email, name, password_hash, role, totp_secret_enc, totp_enabled, created_at FROM users WHERE email = ?`,
 		strings.ToLower(strings.TrimSpace(email)),
-	).Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.CreatedAt)
+	).Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.TOTPSecretEnc, &totpEn, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
+	u.TOTPEnabled = totpEn == 1
 	return &u, nil
+}
+
+func (s *Store) GetUserByID(ctx context.Context, id string) (*User, error) {
+	var u User
+	var totpEn int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, email, name, password_hash, role, totp_secret_enc, totp_enabled, created_at FROM users WHERE id = ?`,
+		id,
+	).Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.TOTPSecretEnc, &totpEn, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	u.TOTPEnabled = totpEn == 1
+	return &u, nil
+}
+
+func (s *Store) UpdateUserTOTP(ctx context.Context, userID, secretEnc string, enabled bool) error {
+	en := 0
+	if enabled {
+		en = 1
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE users SET totp_secret_enc = ?, totp_enabled = ? WHERE id = ?`,
+		secretEnc, en, userID,
+	)
+	return err
+}
+
+func (s *Store) UpdateUserPassword(ctx context.Context, userID, passwordHash string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE users SET password_hash = ? WHERE id = ?`,
+		passwordHash, userID,
+	)
+	return err
 }
 
 func (s *Store) AppendAuditLog(ctx context.Context, userID, email, ip, action, resType, resID, details string) error {
