@@ -1,4 +1,4 @@
-import { Search, LogOut, Plus, Wifi, WifiOff } from 'lucide-react'
+import { Search, LogOut, Plus, Wifi, WifiOff, ShieldCheck } from 'lucide-react'
 import { PageKey, User } from '../types'
 import { NodosLogo } from './NodosLogo'
 
@@ -7,6 +7,7 @@ interface NavbarProps {
   onNavigate: (page: PageKey) => void
   onOpenConnectVPS: () => void
   onOpenSearch: () => void
+  onOpenSecurity: () => void
   onLogout: () => void
   wsConnected: boolean
   user: User
@@ -27,6 +28,7 @@ export function Navbar({
   onNavigate,
   onOpenConnectVPS,
   onOpenSearch,
+  onOpenSecurity,
   onLogout,
   wsConnected,
   user,
@@ -98,6 +100,14 @@ export function Navbar({
           >
             <Plus className="h-3.5 w-3.5" />
             <span>Connect VPS</span>
+          </button>
+
+          <button
+            onClick={onOpenSecurity}
+            title="Account security & 2FA"
+            className="flex h-8 w-8 items-center justify-center rounded-[12px] bg-surface-outer text-ink-secondary transition hover:bg-surface-tile hover:text-emerald"
+          >
+            <ShieldCheck className="h-4 w-4" />
           </button>
 
           <button

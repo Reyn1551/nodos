@@ -9,8 +9,10 @@ interface LoginPageProps {
 }
 
 export function LoginPage({ onSuccess }: LoginPageProps) {
-  const [email, setEmail] = useState('admin@nodos.local')
-  const [password, setPassword] = useState('nodos-admin-123')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [challengeToken, setChallengeToken] = useState('')
+  const [otp, setOtp] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -19,12 +21,33 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
     setError('')
     setLoading(true)
     try {
-      const res = await apiFetch<{ token: string; user: User }>('/api/v1/auth/login', {
+      if (challengeToken) {
+        const res = await apiFetch<{ token: string; user: User }>('/api/v1/auth/login/totp', {
+          method: 'POST',
+          body: JSON.stringify({ challenge_token: challengeToken, otp: otp.trim() }),
+        })
+        setToken(res.token)
+        onSuccess(res.user)
+        return
+      }
+      const res = await apiFetch<{
+        token?: string
+        user?: User
+        requires_totp?: boolean
+        challenge_token?: string
+      }>('/api/v1/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       })
-      setToken(res.token)
-      onSuccess(res.user)
+      if (res.requires_totp && res.challenge_token) {
+        setChallengeToken(res.challenge_token)
+        setOtp('')
+        return
+      }
+      if (res.token && res.user) {
+        setToken(res.token)
+        onSuccess(res.user)
+      }
     } catch (err: any) {
       setError(err.message || 'Login failed')
     } finally {
@@ -63,33 +86,72 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
         </div>
 
         <div className="flex flex-col justify-center p-9 sm:p-11">
-          <h2 className="text-2xl font-semibold tracking-tight text-ink-primary">Sign in</h2>
+          <h2 className="text-2xl font-semibold tracking-tight text-ink-primary">
+            {challengeToken ? 'Authenticator verification' : 'Sign in'}
+          </h2>
           <p className="mt-1.5 text-sm text-ink-secondary">
-            Enter your control plane credentials to manage your fleet.
+            {challengeToken
+              ? 'Enter the 6-digit code from your authenticator app.'
+              : 'Enter your control plane credentials to manage your fleet.'}
           </p>
 
           <form onSubmit={handleSubmit} className="mt-7 space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-ink-secondary">Email address</label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="mt-1.5 w-full rounded-[14px] bg-surface-tile px-4 py-3 text-sm text-ink-primary focus:outline-2 focus:outline-vermilion"
-              />
-            </div>
+            {!challengeToken ? (
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-ink-secondary">Email address</label>
+                  <input
+                    type="email"
+                    required
+                    autoComplete="username"
+                    placeholder="admin@example.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    className="mt-1.5 w-full rounded-[14px] bg-surface-tile px-4 py-3 text-sm text-ink-primary focus:outline-2 focus:outline-vermilion"
+                  />
+                </div>
 
-            <div>
-              <label className="block text-xs font-medium text-ink-secondary">Password</label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="mt-1.5 w-full rounded-[14px] bg-surface-tile px-4 py-3 text-sm text-ink-primary focus:outline-2 focus:outline-vermilion"
-              />
-            </div>
+                <div>
+                  <label className="block text-xs font-medium text-ink-secondary">Password</label>
+                  <input
+                    type="password"
+                    required
+                    autoComplete="current-password"
+                    placeholder="••••••••••••"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="mt-1.5 w-full rounded-[14px] bg-surface-tile px-4 py-3 text-sm text-ink-primary focus:outline-2 focus:outline-vermilion"
+                  />
+                </div>
+              </>
+            ) : (
+              <div>
+                <label className="block text-xs font-medium text-ink-secondary">6-digit Authenticator OTP</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  required
+                  autoFocus
+                  placeholder="123456"
+                  value={otp}
+                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  className="mt-1.5 w-full rounded-[14px] bg-surface-tile px-4 py-3 font-mono text-lg tracking-[0.35em] text-ink-primary focus:outline-2 focus:outline-vermilion"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChallengeToken('')
+                    setOtp('')
+                    setError('')
+                  }}
+                  className="mt-2 text-xs font-medium text-ink-secondary hover:text-ink-primary"
+                >
+                  Back to password login
+                </button>
+              </div>
+            )}
 
             {error && (
               <div className="rounded-[14px] bg-vermilion/10 px-4 py-2.5 text-xs font-medium text-vermilion">
@@ -102,15 +164,10 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
               disabled={loading}
               className="flex w-full items-center justify-center gap-2 rounded-[14px] bg-vermilion px-5 py-3 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
             >
-              <span>{loading ? 'Signing in...' : 'Access Control Plane'}</span>
+              <span>{loading ? 'Verifying...' : challengeToken ? 'Verify & Sign in' : 'Access Control Plane'}</span>
               <ArrowRight className="h-4 w-4" />
             </button>
           </form>
-
-          <div className="mt-6 rounded-[14px] bg-surface-outer p-3.5 text-xs text-ink-secondary">
-            Default local admin: <span className="font-mono text-ink-primary">admin@nodos.local</span> /{' '}
-            <span className="font-mono text-ink-primary">nodos-admin-123</span>
-          </div>
         </div>
       </div>
     </div>

@@ -55,6 +55,19 @@ export function App() {
   const [connectError, setConnectError] = useState('')
   const wsDebounceRef = useRef<number | null>(null)
 
+  // Account Security (2FA TOTP & Password) modal
+  const [securityOpen, setSecurityOpen] = useState(false)
+  const [totpEnabled, setTotpEnabled] = useState(false)
+  const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauth_uri: string } | null>(null)
+  const [totpCode, setTotpCode] = useState('')
+  const [disablePass, setDisablePass] = useState('')
+  const [disableOtp, setDisableOtp] = useState('')
+  const [curPass, setCurPass] = useState('')
+  const [newPass, setNewPass] = useState('')
+  const [secMsg, setSecMsg] = useState('')
+  const [secErr, setSecErr] = useState('')
+  const [copiedSecret, setCopiedSecret] = useState(false)
+
   const refreshAll = useCallback(async () => {
     if (!getToken()) return
     try {
@@ -125,10 +138,23 @@ export function App() {
       }, 5000)
     }
 
-    const connect = () => {
+    const connect = async () => {
+      if (disposed) return
+      let wsToken = ''
+      try {
+        const res = await apiFetch<{ ticket: string }>('/api/v1/auth/ws-ticket', { method: 'POST' })
+        wsToken = res.ticket
+      } catch {
+        if (!disposed) {
+          const delay = Math.min(30000, 1000 * 2 ** attempt)
+          attempt += 1
+          reconnectTimer = window.setTimeout(() => void connect(), delay)
+        }
+        return
+      }
       if (disposed) return
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      ws = new WebSocket(`${proto}//${window.location.host}/ws/live?token=${encodeURIComponent(getToken())}`)
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/live?token=${encodeURIComponent(wsToken)}`)
       ws.onopen = () => {
         if (!disposed) {
           attempt = 0
@@ -143,11 +169,11 @@ export function App() {
         setWsConnected(false)
         const delay = Math.min(30000, 1000 * 2 ** attempt)
         attempt += 1
-        reconnectTimer = window.setTimeout(connect, delay)
+        reconnectTimer = window.setTimeout(() => void connect(), delay)
       }
     }
 
-    connect()
+    void connect()
 
     return () => {
       disposed = true
@@ -248,6 +274,20 @@ export function App() {
           setConnectOpen(true)
         }}
         onOpenSearch={() => setSearchOpen(true)}
+        onOpenSecurity={() => {
+          setSecMsg('')
+          setSecErr('')
+          setTotpSetup(null)
+          setTotpCode('')
+          setDisablePass('')
+          setDisableOtp('')
+          setCurPass('')
+          setNewPass('')
+          setSecurityOpen(true)
+          apiFetch<{ enabled: boolean }>('/api/v1/auth/totp/status')
+            .then((r) => setTotpEnabled(r.enabled))
+            .catch(() => {})
+        }}
         onLogout={() => {
           setToken('')
           setUser(null)
@@ -404,6 +444,219 @@ export function App() {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {securityOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-lg rounded-[28px] border border-hairline bg-canvas p-6 shadow-card-float">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-lg font-semibold text-ink-primary">Account Security</h3>
+                <p className="text-xs text-ink-secondary">
+                  Configure Authenticator 2FA (TOTP) and update your control plane password.
+                </p>
+              </div>
+              <button
+                onClick={() => setSecurityOpen(false)}
+                className="rounded-full bg-surface-tile p-1.5 text-ink-secondary hover:text-ink-primary"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {secErr && (
+              <div className="mt-4 rounded-[12px] border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {secErr}
+              </div>
+            )}
+            {secMsg && (
+              <div className="mt-4 rounded-[12px] border border-emerald/30 bg-emerald/10 px-3 py-2 text-xs text-emerald">
+                {secMsg}
+              </div>
+            )}
+
+            <div className="mt-5 space-y-5">
+              <div className="rounded-[18px] border border-hairline bg-surface-outer p-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-sm font-semibold text-ink-primary">Authenticator 2FA (TOTP)</div>
+                    <div className="text-xs text-ink-secondary">
+                      Status: <span className={totpEnabled ? 'font-semibold text-emerald' : 'font-semibold text-ink-primary'}>{totpEnabled ? 'Enabled' : 'Disabled'}</span>
+                    </div>
+                  </div>
+                  {!totpEnabled && !totpSetup && (
+                    <button
+                      onClick={async () => {
+                        setSecErr('')
+                        setSecMsg('')
+                        try {
+                          const res = await apiFetch<{ secret: string; otpauth_uri: string }>('/api/v1/auth/totp/setup', { method: 'POST' })
+                          setTotpSetup(res)
+                        } catch (err: any) {
+                          setSecErr(err.message || 'Failed to start 2FA setup')
+                        }
+                      }}
+                      className="rounded-[12px] bg-vermilion px-3.5 py-1.5 text-xs font-semibold text-white"
+                    >
+                      Enable 2FA
+                    </button>
+                  )}
+                </div>
+
+                {!totpEnabled && totpSetup && (
+                  <div className="mt-3 space-y-3 border-t border-hairline pt-3">
+                    <div className="text-xs text-ink-secondary">
+                      Add this key to Google Authenticator, Bitwarden, or 1Password (SHA1, 6 digits, 30s):
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-[12px] border border-hairline bg-canvas px-3 py-2">
+                      <code className="truncate font-mono text-xs text-ink-primary">{totpSetup.secret}</code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(totpSetup.secret)
+                          setCopiedSecret(true)
+                          setTimeout(() => setCopiedSecret(false), 1500)
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-vermilion"
+                      >
+                        {copiedSecret ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copiedSecret ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        placeholder="Enter 6-digit code"
+                        value={totpCode}
+                        onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        className="flex-1 rounded-[12px] border border-hairline bg-canvas px-3 py-2 font-mono text-sm text-ink-primary"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setSecErr('')
+                          setSecMsg('')
+                          try {
+                            await apiFetch('/api/v1/auth/totp/enable', {
+                              method: 'POST',
+                              body: JSON.stringify({ otp: totpCode }),
+                            })
+                            setTotpEnabled(true)
+                            setTotpSetup(null)
+                            setTotpCode('')
+                            setSecMsg('Authenticator 2FA enabled.')
+                          } catch (err: any) {
+                            setSecErr(err.message || 'Invalid code')
+                          }
+                        }}
+                        className="rounded-[12px] bg-dark-base px-4 py-2 text-xs font-semibold text-white"
+                      >
+                        Verify & Activate
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {totpEnabled && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault()
+                      setSecErr('')
+                      setSecMsg('')
+                      try {
+                        await apiFetch('/api/v1/auth/totp/disable', {
+                          method: 'POST',
+                          body: JSON.stringify({ password: disablePass, otp: disableOtp }),
+                        })
+                        setTotpEnabled(false)
+                        setDisablePass('')
+                        setDisableOtp('')
+                        setSecMsg('Authenticator 2FA disabled.')
+                      } catch (err: any) {
+                        setSecErr(err.message || 'Failed to disable 2FA')
+                      }
+                    }}
+                    className="mt-3 grid grid-cols-1 gap-2 border-t border-hairline pt-3 sm:grid-cols-3"
+                  >
+                    <input
+                      type="password"
+                      required
+                      placeholder="Current password"
+                      value={disablePass}
+                      onChange={(e) => setDisablePass(e.target.value)}
+                      className="rounded-[12px] border border-hairline bg-canvas px-3 py-2 text-xs text-ink-primary"
+                    />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      placeholder="6-digit OTP"
+                      value={disableOtp}
+                      onChange={(e) => setDisableOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      className="rounded-[12px] border border-hairline bg-canvas px-3 py-2 font-mono text-xs text-ink-primary"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-[12px] border border-vermilion/40 bg-canvas px-3 py-2 text-xs font-semibold text-vermilion hover:bg-vermilion hover:text-white"
+                    >
+                      Disable 2FA
+                    </button>
+                  </form>
+                )}
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault()
+                  setSecErr('')
+                  setSecMsg('')
+                  try {
+                    await apiFetch('/api/v1/auth/password', {
+                      method: 'POST',
+                      body: JSON.stringify({ current_password: curPass, new_password: newPass }),
+                    })
+                    setCurPass('')
+                    setNewPass('')
+                    setSecMsg('Password updated successfully.')
+                  } catch (err: any) {
+                    setSecErr(err.message || 'Failed to update password')
+                  }
+                }}
+                className="space-y-3 rounded-[18px] border border-hairline bg-surface-outer p-4"
+              >
+                <div className="text-sm font-semibold text-ink-primary">Change Password</div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="password"
+                    required
+                    placeholder="Current password"
+                    value={curPass}
+                    onChange={(e) => setCurPass(e.target.value)}
+                    className="rounded-[12px] border border-hairline bg-canvas px-3 py-2 text-xs text-ink-primary"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    placeholder="New password (min 10 chars)"
+                    value={newPass}
+                    onChange={(e) => setNewPass(e.target.value)}
+                    className="rounded-[12px] border border-hairline bg-canvas px-3 py-2 text-xs text-ink-primary"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="rounded-[12px] bg-dark-base px-4 py-2 text-xs font-semibold text-white"
+                >
+                  Update Password
+                </button>
+              </form>
+            </div>
           </div>
         </div>
       )}
