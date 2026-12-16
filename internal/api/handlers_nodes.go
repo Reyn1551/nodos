@@ -181,6 +181,10 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "command must be between 1 and 2048 characters")
 			return
 		}
+		if err := security.ValidateSafeShellCommand(cmdText); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	case "systemd_action":
 		if err := security.ValidateUnitName(req.Target); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())

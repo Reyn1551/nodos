@@ -512,6 +512,11 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 			cmdText = req.Args["cmd"]
 		}
 		cmdText = normalizeShellCommand(cmdText)
+		if err := security.ValidateSafeShellCommand(cmdText); err != nil {
+			resp.ExitCode = 126
+			resp.Error = err.Error()
+			return resp
+		}
 		cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(cmdCtx, "sh", "-c", cmdText).CombinedOutput()
