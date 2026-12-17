@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -34,10 +35,18 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		Containers   []string `json:"containers"`
 		SystemdUnits []string `json:"systemd_units"`
 		ComposePath  string   `json:"compose_path"`
+		AppURL       string   `json:"app_url"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
+	}
+	req.AppURL = cleanLine(req.AppURL)
+	if req.AppURL != "" {
+		if _, err := security.ValidateHTTPURL(req.AppURL, security.AllowPrivateTargets()); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid app_url: "+err.Error())
+			return
+		}
 	}
 	if req.ComposePath != "" {
 		cleanPath, err := security.ValidateComposePath(req.ComposePath)
@@ -59,6 +68,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		Containers:   req.Containers,
 		SystemdUnits: req.SystemdUnits,
 		ComposePath:  req.ComposePath,
+		AppURL:       req.AppURL,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -88,13 +98,82 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 			linkedContainers = append(linkedContainers, c)
 		}
 	}
+	var lastAudit *ProjectAuditReport
+	if p.LastAuditJSON != "" {
+		var rep ProjectAuditReport
+		if json.Unmarshal([]byte(p.LastAuditJSON), &rep) == nil {
+			lastAudit = &rep
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"project":     p,
 		"deployments": deployments,
 		"api_metrics": metrics,
 		"errors":      errorsList,
 		"containers":  linkedContainers,
+		"audit":       lastAudit,
 	})
+}
+
+func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	cur, err := s.store.GetProject(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "project not found")
+		return
+	}
+	var req struct {
+		AppURL      *string  `json:"app_url"`
+		ComposePath *string  `json:"compose_path"`
+		RepoURL     *string  `json:"repo_url"`
+		NodeIDs     []string `json:"node_ids"`
+		Containers  []string `json:"containers"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	appURL := cur.AppURL
+	if req.AppURL != nil {
+		appURL = cleanLine(*req.AppURL)
+		if appURL != "" {
+			if _, err := security.ValidateHTTPURL(appURL, security.AllowPrivateTargets()); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid app_url: "+err.Error())
+				return
+			}
+		}
+	}
+	composePath := cur.ComposePath
+	if req.ComposePath != nil {
+		composePath = strings.TrimSpace(*req.ComposePath)
+		if composePath != "" {
+			cleanPath, err := security.ValidateComposePath(composePath)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			composePath = cleanPath
+		}
+	}
+	repoURL := cur.RepoURL
+	if req.RepoURL != nil {
+		repoURL = cleanLine(*req.RepoURL)
+	}
+	nodeIDs := cur.NodeIDs
+	if req.NodeIDs != nil {
+		nodeIDs = req.NodeIDs
+	}
+	containers := cur.Containers
+	if req.Containers != nil {
+		containers = req.Containers
+	}
+	updated, err := s.store.UpdateProjectSettings(r.Context(), cur.ID, appURL, composePath, repoURL, nodeIDs, containers)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "project.update", "project", updated.ID, "Updated project configuration")
+	writeJSON(w, http.StatusOK, map[string]any{"project": updated})
 }
 
 func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {

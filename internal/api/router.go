@@ -105,6 +105,8 @@ func (s *Server) Router() http.Handler {
 		pr.Get("/api/v1/projects/{id}/deployments", s.handleListDeployments)
 		pr.Get("/api/v1/projects/{id}/secrets", s.handleListSecrets)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects", s.handleCreateProject)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/projects/{id}", s.handleUpdateProject)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/audit", s.handleAuditProject)
 		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/projects/{id}", s.handleDeleteProject)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/sync-manifest", s.handleSyncManifest)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/deploy", s.handleDeployProject)

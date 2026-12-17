@@ -600,3 +600,100 @@ func TestTOTP2FAAndScopedWSTicketAndHSTS(t *testing.T) {
 		t.Fatalf("totp disable failed: %d (%s)", disableRR.Code, disableRR.Body.String())
 	}
 }
+
+func TestProjectHealthAuditAndSettings(t *testing.T) {
+	t.Setenv("NODOS_ALLOW_PRIVATE_TARGETS", "true")
+	handler, _, _, tm := setupTestServerFull(t)
+
+	tok, err := tm.SignToken("u-owner-audit", "owner@nodos.local", "Owner", "owner", time.Hour)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	exposeEnv := true
+	mockApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.env" && exposeEnv {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("DB_PASSWORD=supersecret\nAPI_KEY=12345\n"))
+			return
+		}
+		if r.URL.Path == "/.env" {
+			http.NotFound(w, r)
+			return
+		}
+		if !exposeEnv {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html><body>OK</body></html>"))
+	}))
+	defer mockApp.Close()
+
+	// Create project with no app_url first, then update via PATCH
+	createRR := doReq(t, handler, http.MethodPost, "/api/v1/projects", tok, nil, map[string]any{
+		"name":       "Vibe SaaS",
+		"repo_url":   "https://github.com/reyn/vibe-saas",
+		"containers": []string{"vibe-web"},
+	})
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("create project: %d (%s)", createRR.Code, createRR.Body.String())
+	}
+	var createRes struct {
+		Project store.Project `json:"project"`
+	}
+	_ = json.Unmarshal(createRR.Body.Bytes(), &createRes)
+
+	patchRR := doReq(t, handler, http.MethodPatch, "/api/v1/projects/"+createRes.Project.ID, tok, nil, map[string]any{
+		"app_url": mockApp.URL,
+	})
+	if patchRR.Code != http.StatusOK {
+		t.Fatalf("patch project: %d (%s)", patchRR.Code, patchRR.Body.String())
+	}
+
+	// First audit must detect leaked /.env and http:// scheme
+	audit1RR := doReq(t, handler, http.MethodPost, "/api/v1/projects/"+createRes.Project.ID+"/audit", tok, nil, nil)
+	if audit1RR.Code != http.StatusOK {
+		t.Fatalf("audit 1 failed: %d (%s)", audit1RR.Code, audit1RR.Body.String())
+	}
+	var rep1 ProjectAuditReport
+	_ = json.Unmarshal(audit1RR.Body.Bytes(), &rep1)
+	if rep1.Summary.Fail == 0 {
+		t.Fatalf("expected critical failures for exposed .env and plain http, got %+v", rep1)
+	}
+	var sawEnvLeak bool
+	for _, c := range rep1.Checks {
+		if c.ID == "secret_leak_probe" && c.Status == "fail" {
+			sawEnvLeak = true
+		}
+	}
+	if !sawEnvLeak {
+		t.Fatalf("expected secret_leak_probe fail when /.env is exposed, got %+v", rep1.Checks)
+	}
+
+	// Fix /.env exposure and add headers, re-audit and verify improvement + GET persistence
+	exposeEnv = false
+	audit2RR := doReq(t, handler, http.MethodPost, "/api/v1/projects/"+createRes.Project.ID+"/audit", tok, nil, nil)
+	if audit2RR.Code != http.StatusOK {
+		t.Fatalf("audit 2 failed: %d", audit2RR.Code)
+	}
+	var rep2 ProjectAuditReport
+	_ = json.Unmarshal(audit2RR.Body.Bytes(), &rep2)
+	if rep2.Score <= rep1.Score {
+		t.Fatalf("expected score to improve after remediation (%d -> %d)", rep1.Score, rep2.Score)
+	}
+
+	getRR := doReq(t, handler, http.MethodGet, "/api/v1/projects/"+createRes.Project.ID, tok, nil, nil)
+	if getRR.Code != http.StatusOK {
+		t.Fatalf("get project failed: %d", getRR.Code)
+	}
+	var getRes struct {
+		Project store.Project       `json:"project"`
+		Audit   *ProjectAuditReport `json:"audit"`
+	}
+	_ = json.Unmarshal(getRR.Body.Bytes(), &getRes)
+	if getRes.Audit == nil || getRes.Audit.Score != rep2.Score || getRes.Project.AppURL != mockApp.URL {
+		t.Fatalf("expected persisted audit score %d and app_url %s, got %+v", rep2.Score, mockApp.URL, getRes)
+	}
+}
