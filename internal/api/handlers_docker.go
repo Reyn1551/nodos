@@ -145,3 +145,22 @@ func (s *Server) handleApplyCompose(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
+
+func (s *Server) handleAssignContainerProject(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		ProjectID string `json:"project_id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	updated, err := s.store.AssignContainerProject(r.Context(), id, req.ProjectID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = s.store.EvaluateCompliance(r.Context())
+	s.audit(r, "docker.link_project", "container", id, fmt.Sprintf("project_id=%s", updated.ProjectID))
+	writeJSON(w, http.StatusOK, map[string]any{"container": updated})
+}

@@ -108,6 +108,7 @@ func (s *Server) Router() http.Handler {
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/projects/{id}", s.handleUpdateProject)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/audit", s.handleAuditProject)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/discover-apis", s.handleDiscoverProjectAPIs)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/auto-link-docker", s.handleAutoLinkProjectDocker)
 		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/projects/{id}", s.handleDeleteProject)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/sync-manifest", s.handleSyncManifest)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/deploy", s.handleDeployProject)
@@ -119,6 +120,7 @@ func (s *Server) Router() http.Handler {
 		pr.Get("/api/v1/docker/{nodeId}/compose", s.handleGetCompose)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/docker/{nodeId}/containers/{cid}/action", s.handleContainerAction)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Put("/api/v1/docker/{nodeId}/compose", s.handleApplyCompose)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/docker/containers/{id}/project", s.handleAssignContainerProject)
 
 		// Databases
 		pr.Get("/api/v1/databases", s.handleListDatabases)

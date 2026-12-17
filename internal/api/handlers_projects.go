@@ -77,6 +77,12 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.ensurePrimaryProjectEndpoint(r.Context(), p)
+	if p.ProjectType != "static" {
+		_, _ = s.autoLinkProjectDocker(r.Context(), p)
+		if refreshed, gerr := s.store.GetProject(r.Context(), p.ID); gerr == nil {
+			p = refreshed
+		}
+	}
 	s.audit(r, "project.create", "project", p.ID, "Registered project "+p.Name)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"project":    p,
@@ -189,6 +195,8 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.ensurePrimaryProjectEndpoint(r.Context(), updated)
+	_ = s.store.ReconcileProjectContainerLinks(r.Context(), updated.ID, updated.Containers)
+	_ = s.store.EvaluateCompliance(r.Context())
 	s.audit(r, "project.update", "project", updated.ID, "Updated project configuration")
 	writeJSON(w, http.StatusOK, map[string]any{"project": updated})
 }

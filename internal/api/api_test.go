@@ -16,6 +16,7 @@ import (
 	"github.com/reynboo/nodos/internal/auth"
 	"github.com/reynboo/nodos/internal/crypto"
 	"github.com/reynboo/nodos/internal/hub"
+	"github.com/reynboo/nodos/internal/protocol"
 	"github.com/reynboo/nodos/internal/store"
 )
 
@@ -853,5 +854,143 @@ func TestProjectAutoDiscoverAPIs(t *testing.T) {
 	_ = json.Unmarshal(disc2RR.Body.Bytes(), &res2)
 	if res2.AddedCount != 0 || res2.TotalCount != res1.TotalCount {
 		t.Fatalf("expected 0 new routes on second discovery, got added=%d total=%d (want %d)", res2.AddedCount, res2.TotalCount, res1.TotalCount)
+	}
+}
+
+func TestProjectAutoLinkDockerAndManualAssign(t *testing.T) {
+	handler, st, _, tm := setupTestServerFull(t)
+	ctx := t.Context()
+
+	rawBT, _, err := st.CreateBootstrapToken(ctx, "docker-node", "owner")
+	if err != nil {
+		t.Fatalf("bootstrap token: %v", err)
+	}
+	node, _, err := st.ConsumeBootstrapTokenAndEnroll(ctx, rawBT, "docker-host", "docker-node")
+	if err != nil {
+		t.Fatalf("enroll node: %v", err)
+	}
+
+	tok, err := tm.SignToken("u-docker", "owner@nodos.local", "Owner", "owner", time.Hour)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	// Create Beta project first so label matching on metrics ingest can bind beta-worker to Beta App
+	betaRR := doReq(t, handler, http.MethodPost, "/api/v1/projects", tok, nil, map[string]any{
+		"name":         "Beta App",
+		"slug":         "beta-app",
+		"project_type": "vps",
+	})
+	if betaRR.Code != http.StatusCreated {
+		t.Fatalf("create beta project failed: %d (%s)", betaRR.Code, betaRR.Body.String())
+	}
+	var betaRes struct {
+		Project store.Project `json:"project"`
+	}
+	_ = json.Unmarshal(betaRR.Body.Bytes(), &betaRes)
+
+	if err := st.SaveMetricsBatch(ctx, node.ID, protocol.MetricsBatchPayload{
+		Host: protocol.HostMetrics{Time: time.Now().UTC(), CPUPct: 12.5},
+		Containers: []protocol.ContainerInfo{
+			{ID: "cid-alpha", Name: "/alpha-api", Image: "ghcr.io/test/alpha:latest", State: "running", Status: "Up 2m", MemLimit: 512},
+			{ID: "cid-beta", Name: "/beta-worker", Image: "busybox:latest", State: "running", Status: "Up 2m", MemLimit: 256, Labels: map[string]string{"nodos.project": "beta-app"}},
+			{ID: "cid-redis", Name: "/redis-shared", Image: "redis:7-alpine", State: "running", Status: "Up 2m", MemLimit: 256},
+		},
+	}); err != nil {
+		t.Fatalf("save metrics batch: %v", err)
+	}
+
+	// Create Alpha App (no containers explicitly passed; auto-link should detect alpha-api + populate node_ids)
+	alphaRR := doReq(t, handler, http.MethodPost, "/api/v1/projects", tok, nil, map[string]any{
+		"name":         "Alpha App",
+		"project_type": "vps",
+		"repo_url":     "https://github.com/test/alpha.git",
+	})
+	if alphaRR.Code != http.StatusCreated {
+		t.Fatalf("create alpha project failed: %d (%s)", alphaRR.Code, alphaRR.Body.String())
+	}
+	var alphaCreateRes struct {
+		Project store.Project `json:"project"`
+	}
+	_ = json.Unmarshal(alphaRR.Body.Bytes(), &alphaCreateRes)
+	alphaID := alphaCreateRes.Project.ID
+	if len(alphaCreateRes.Project.NodeIDs) != 1 || alphaCreateRes.Project.NodeIDs[0] != node.ID {
+		t.Fatalf("expected alpha node_ids=[%s], got %+v", node.ID, alphaCreateRes.Project.NodeIDs)
+	}
+
+	// Verify GET /projects/{id} returns alpha-api and NOT beta-worker or redis-shared
+	detailRR := doReq(t, handler, http.MethodGet, "/api/v1/projects/"+alphaID, tok, nil, nil)
+	if detailRR.Code != http.StatusOK {
+		t.Fatalf("get alpha project failed: %d", detailRR.Code)
+	}
+	var detailRes struct {
+		Containers []store.ContainerRecord `json:"containers"`
+	}
+	_ = json.Unmarshal(detailRR.Body.Bytes(), &detailRes)
+	if len(detailRes.Containers) != 1 || detailRes.Containers[0].Name != "alpha-api" {
+		t.Fatalf("expected only alpha-api linked to Alpha App, got %+v", detailRes.Containers)
+	}
+
+	// Re-running auto-link-docker must be idempotent (linked_count == 0, total_count == 1)
+	linkAgainRR := doReq(t, handler, http.MethodPost, "/api/v1/projects/"+alphaID+"/auto-link-docker", tok, nil, nil)
+	if linkAgainRR.Code != http.StatusOK {
+		t.Fatalf("auto-link-docker failed: %d (%s)", linkAgainRR.Code, linkAgainRR.Body.String())
+	}
+	var linkAgain AutoLinkDockerResult
+	_ = json.Unmarshal(linkAgainRR.Body.Bytes(), &linkAgain)
+	if linkAgain.LinkedCount != 0 || linkAgain.TotalCount != 1 {
+		t.Fatalf("expected idempotent auto-link linked=0 total=1, got linked=%d total=%d", linkAgain.LinkedCount, linkAgain.TotalCount)
+	}
+
+	// Locate redis-shared and beta-worker in /docker/containers
+	listRR := doReq(t, handler, http.MethodGet, "/api/v1/docker/containers", tok, nil, nil)
+	if listRR.Code != http.StatusOK {
+		t.Fatalf("list containers failed: %d", listRR.Code)
+	}
+	var listRes struct {
+		Items []store.ContainerRecord `json:"items"`
+	}
+	_ = json.Unmarshal(listRR.Body.Bytes(), &listRes)
+	var redisRowID string
+	for _, c := range listRes.Items {
+		if c.Name == "beta-worker" && c.ProjectID != betaRes.Project.ID {
+			t.Fatalf("expected beta-worker matched to Beta App via nodos.project label, got %q", c.ProjectID)
+		}
+		if c.Name == "redis-shared" {
+			redisRowID = c.ID
+		}
+	}
+	if redisRowID == "" {
+		t.Fatal("redis-shared container row not found")
+	}
+
+	// Manual link redis-shared -> Alpha App
+	assignRR := doReq(t, handler, http.MethodPatch, "/api/v1/docker/containers/"+redisRowID+"/project", tok, nil, map[string]any{
+		"project_id": alphaID,
+	})
+	if assignRR.Code != http.StatusOK {
+		t.Fatalf("manual assign failed: %d (%s)", assignRR.Code, assignRR.Body.String())
+	}
+	var assignRes struct {
+		Container store.ContainerRecord `json:"container"`
+	}
+	_ = json.Unmarshal(assignRR.Body.Bytes(), &assignRes)
+	if assignRes.Container.ProjectID != alphaID {
+		t.Fatalf("expected redis-shared linked to %s, got %q", alphaID, assignRes.Container.ProjectID)
+	}
+
+	// Unlink redis-shared -> ""
+	unlinkRR := doReq(t, handler, http.MethodPatch, "/api/v1/docker/containers/"+redisRowID+"/project", tok, nil, map[string]any{
+		"project_id": "",
+	})
+	if unlinkRR.Code != http.StatusOK {
+		t.Fatalf("manual unlink failed: %d (%s)", unlinkRR.Code, unlinkRR.Body.String())
+	}
+	var unlinkRes struct {
+		Container store.ContainerRecord `json:"container"`
+	}
+	_ = json.Unmarshal(unlinkRR.Body.Bytes(), &unlinkRes)
+	if unlinkRes.Container.ProjectID != "" {
+		t.Fatalf("expected redis-shared project_id empty after unlink, got %q", unlinkRes.Container.ProjectID)
 	}
 }

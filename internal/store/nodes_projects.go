@@ -143,17 +143,26 @@ func (s *Store) SaveMetricsBatch(ctx context.Context, nodeID string, batch proto
 	}
 
 	if batch.Containers != nil {
-		// Build project matching index from registered projects' containers list.
+		// Build project matching index from registered projects' containers list and slugs.
 		projectMap := map[string]string{}
-		pRows, err := tx.QueryContext(ctx, `SELECT id, containers_json FROM projects`)
+		slugMap := map[string]string{}
+		idSet := map[string]bool{}
+		pRows, err := tx.QueryContext(ctx, `SELECT id, slug, containers_json FROM projects`)
 		if err == nil {
 			for pRows.Next() {
-				var pid, cJSON string
-				if pRows.Scan(&pid, &cJSON) == nil {
+				var pid, slug, cJSON string
+				if pRows.Scan(&pid, &slug, &cJSON) == nil {
+					idSet[pid] = true
+					if sKey := strings.ToLower(strings.TrimSpace(slug)); sKey != "" {
+						slugMap[sKey] = pid
+					}
 					var names []string
 					_ = json.Unmarshal([]byte(cJSON), &names)
 					for _, cname := range names {
-						projectMap[strings.TrimPrefix(cname, "/")] = pid
+						clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cname), "/"))
+						if clean != "" {
+							projectMap[clean] = pid
+						}
 					}
 				}
 			}
@@ -166,10 +175,21 @@ func (s *Store) SaveMetricsBatch(ctx context.Context, nodeID string, batch proto
 		}
 		for _, c := range batch.Containers {
 			cleanName := strings.TrimPrefix(c.Name, "/")
-			pid := projectMap[cleanName]
+			pid := projectMap[strings.ToLower(cleanName)]
 			if pid == "" && c.Labels != nil {
-				if p, ok := c.Labels["nodos.project"]; ok {
-					pid = p
+				if rawProj := strings.TrimSpace(c.Labels["nodos.project"]); rawProj != "" {
+					if idSet[rawProj] {
+						pid = rawProj
+					} else if matched, ok := slugMap[strings.ToLower(rawProj)]; ok {
+						pid = matched
+					}
+				}
+			}
+			if pid == "" && c.Labels != nil {
+				if composeProj := strings.TrimSpace(c.Labels["com.docker.compose.project"]); composeProj != "" {
+					if matched, ok := slugMap[strings.ToLower(composeProj)]; ok {
+						pid = matched
+					}
 				}
 			}
 			_, err := tx.ExecContext(ctx,
@@ -399,6 +419,169 @@ func (s *Store) UpdateProjectSettings(ctx context.Context, id, projectType, appU
 		return nil, err
 	}
 	return s.GetProject(ctx, id)
+}
+
+// ReconcileProjectContainerLinks synchronizes persisted container project_id rows with a project's container list.
+func (s *Store) ReconcileProjectContainerLinks(ctx context.Context, projectID string, containerNames []string) error {
+	wantSet := make(map[string]bool, len(containerNames))
+	for _, raw := range containerNames {
+		norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "/"))
+		if norm != "" {
+			wantSet[norm] = true
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type rowItem struct {
+		id        string
+		name      string
+		projectID string
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, project_id FROM containers`)
+	if err != nil {
+		return err
+	}
+	var items []rowItem
+	for rows.Next() {
+		var r rowItem
+		if err := rows.Scan(&r.id, &r.name, &r.projectID); err != nil {
+			rows.Close()
+			return err
+		}
+		items = append(items, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, r := range items {
+		norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(r.name), "/"))
+		inWant := wantSet[norm]
+		if r.projectID == projectID && !inWant {
+			if _, err := tx.ExecContext(ctx, `UPDATE containers SET project_id = '' WHERE id = ?`, r.id); err != nil {
+				return err
+			}
+		} else if inWant && (r.projectID == "" || r.projectID == projectID) {
+			if _, err := tx.ExecContext(ctx, `UPDATE containers SET project_id = ? WHERE id = ?`, projectID, r.id); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+// AssignContainerProject links or unlinks a single container row to a project and updates projects.containers_json.
+func (s *Store) AssignContainerProject(ctx context.Context, containerRowID, targetProjectID string) (*ContainerRecord, error) {
+	containerRowID = strings.TrimSpace(containerRowID)
+	targetProjectID = strings.TrimSpace(targetProjectID)
+
+	var rawName string
+	if err := s.db.QueryRowContext(ctx, `SELECT name FROM containers WHERE id = ?`, containerRowID).Scan(&rawName); err != nil {
+		return nil, errors.New("container not found")
+	}
+	cleanName := strings.TrimPrefix(strings.TrimSpace(rawName), "/")
+
+	if targetProjectID != "" {
+		if _, err := s.GetProject(ctx, targetProjectID); err != nil {
+			return nil, errors.New("target project not found")
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `UPDATE containers SET project_id = ? WHERE id = ?`, targetProjectID, containerRowID); err != nil {
+		return nil, err
+	}
+
+	type projRow struct {
+		id             string
+		containersJSON string
+	}
+	pRows, err := tx.QueryContext(ctx, `SELECT id, containers_json FROM projects`)
+	if err != nil {
+		return nil, err
+	}
+	var projects []projRow
+	for pRows.Next() {
+		var pr projRow
+		if err := pRows.Scan(&pr.id, &pr.containersJSON); err != nil {
+			pRows.Close()
+			return nil, err
+		}
+		projects = append(projects, pr)
+	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		return nil, err
+	}
+	pRows.Close()
+
+	for _, pr := range projects {
+		var names []string
+		_ = json.Unmarshal([]byte(pr.containersJSON), &names)
+		filtered := make([]string, 0, len(names)+1)
+		seen := make(map[string]bool, len(names)+1)
+		found := false
+		for _, n := range names {
+			trimmed := strings.TrimPrefix(strings.TrimSpace(n), "/")
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if strings.EqualFold(trimmed, cleanName) {
+				found = true
+				continue
+			}
+			if !seen[key] {
+				seen[key] = true
+				filtered = append(filtered, trimmed)
+			}
+		}
+
+		changed := false
+		if pr.id == targetProjectID {
+			filtered = append(filtered, cleanName)
+			changed = !found
+		} else if found {
+			changed = true
+		}
+
+		if changed {
+			if _, err := tx.ExecContext(ctx, `UPDATE projects SET containers_json = ? WHERE id = ?`, mustJSON(filtered), pr.id); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	var c ContainerRecord
+	err = s.db.QueryRowContext(ctx,
+		`SELECT c.id, c.node_id, COALESCE(n.name, ''), c.container_id, c.name, c.image, c.state, c.status, c.ports,
+		        c.cpu_pct, c.mem_used_mb, c.mem_limit_mb, c.net_rx_bps, c.net_tx_bps, c.restarts, c.project_id, c.updated_at
+		 FROM containers c LEFT JOIN vps_nodes n ON n.id = c.node_id
+		 WHERE c.id = ?`,
+		containerRowID,
+	).Scan(&c.ID, &c.NodeID, &c.NodeName, &c.ContainerID, &c.Name, &c.Image, &c.State, &c.Status, &c.Ports,
+		&c.CPUPct, &c.MemUsedMB, &c.MemLimitMB, &c.NetRxBps, &c.NetTxBps, &c.Restarts, &c.ProjectID, &c.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
 }
 
 func (s *Store) SaveProjectAudit(ctx context.Context, id string, score int, auditJSON string) error {

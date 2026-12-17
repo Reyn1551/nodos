@@ -336,7 +336,7 @@ func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
 				Title:    "24/7 Synthetic Uptime Monitor",
 				Status:   "warn",
 				Detail:   "No continuous uptime monitor configured for this static site yet.",
-				Fix:      "Add your App URL in the APIs tab (linked to this project) so Nodos checks uptime and latency 24/7.",
+				Fix:      "Click Auto-Detect APIs above (or add your App URL in the APIs tab) so Nodos checks uptime and latency 24/7.",
 			})
 		}
 
@@ -455,7 +455,7 @@ func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
 				Title:    "Container Runtime & Crash Loops",
 				Status:   "warn",
 				Detail:   "No active Docker containers are mapped to this project yet.",
-				Fix:      "Map container names in Project Settings (or label containers with nodos.project) to detect crashes and restarts.",
+				Fix:      "Click Auto-Link Docker above, map container names in Project Settings, or label containers with nodos.project to detect crashes and restarts.",
 			})
 		} else if len(unhealthyCtrs) > 0 {
 			checks = append(checks, ProjectAuditCheck{
