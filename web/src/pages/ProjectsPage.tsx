@@ -1,6 +1,31 @@
 import { useEffect, useState } from 'react'
-import { FolderGit2, KeyRound, Rocket, Eye, EyeOff, Plus, RotateCcw } from 'lucide-react'
-import { Deployment, Project, SecretEntry, VPSNode } from '../types'
+import {
+  FolderGit2,
+  KeyRound,
+  Rocket,
+  Eye,
+  EyeOff,
+  Plus,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  AlertTriangle,
+  CheckCircle2,
+  RefreshCw,
+  ExternalLink,
+  Trash2,
+  Save,
+} from 'lucide-react'
+import {
+  APIMetricAggregate,
+  ContainerRecord,
+  Deployment,
+  ErrorGroup,
+  Project,
+  ProjectAuditReport,
+  SecretEntry,
+  VPSNode,
+} from '../types'
 import { apiFetch, timeAgo } from '../lib/api'
 import { StatusBadge } from '../components/Charts'
 import { TerminalPanel } from '../components/TerminalPanel'
@@ -11,23 +36,44 @@ interface ProjectsPageProps {
   onRefresh: () => void
 }
 
+interface ProjectDetailPayload {
+  project: Project
+  deployments: Deployment[]
+  api_metrics?: APIMetricAggregate[]
+  errors?: ErrorGroup[]
+  containers?: ContainerRecord[]
+  audit?: ProjectAuditReport | null
+}
+
 export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) {
   const [selectedId, setSelectedId] = useState<string>(projects[0]?.id || '')
-  const [detail, setDetail] = useState<{
-    project: Project
-    deployments: Deployment[]
-  } | null>(null)
+  const [detail, setDetail] = useState<ProjectDetailPayload | null>(null)
   const [secrets, setSecrets] = useState<SecretEntry[]>([])
   const [revealSecrets, setRevealSecrets] = useState(false)
-  const [tab, setTab] = useState<'topology' | 'deploy' | 'secrets' | 'sdk'>('topology')
+  const [tab, setTab] = useState<'health' | 'topology' | 'deploy' | 'secrets' | 'sdk'>('health')
 
   // Create modal state
   const [showCreate, setShowCreate] = useState(false)
   const [newName, setNewName] = useState('')
   const [newRepo, setNewRepo] = useState('')
+  const [newAppURL, setNewAppURL] = useState('')
+  const [newComposePath, setNewComposePath] = useState('')
   const [newNode, setNewNode] = useState('')
   const [newContainers, setNewContainers] = useState('')
   const [createdKey, setCreatedKey] = useState('')
+
+  // Project settings edit state
+  const [editAppURL, setEditAppURL] = useState('')
+  const [editRepoURL, setEditRepoURL] = useState('')
+  const [editComposePath, setEditComposePath] = useState('')
+  const [editContainers, setEditContainers] = useState('')
+  const [editNodeId, setEditNodeId] = useState('')
+  const [savingSettings, setSavingSettings] = useState(false)
+  const [settingsMsg, setSettingsMsg] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState(false)
+
+  // Audit state
+  const [auditing, setAuditing] = useState(false)
 
   // Secret form
   const [secKey, setSecKey] = useState('')
@@ -43,16 +89,26 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const [actionErr, setActionErr] = useState('')
 
   useEffect(() => {
-    if (!selectedId && projects.length > 0) setSelectedId(projects[0].id)
+    if ((!selectedId || !projects.some((p) => p.id === selectedId)) && projects.length > 0) {
+      setSelectedId(projects[0].id)
+    } else if (projects.length === 0) {
+      setSelectedId('')
+      setDetail(null)
+    }
   }, [projects, selectedId])
 
   const loadDetail = async (pid: string, reveal = revealSecrets) => {
     if (!pid) return
-    const res = await apiFetch<{ project: Project; deployments: Deployment[] }>(
-      `/api/v1/projects/${pid}`
-    )
+    const res = await apiFetch<ProjectDetailPayload>(`/api/v1/projects/${pid}`)
     setDetail(res)
     setManifestText(JSON.stringify(res.project.manifest || {}, null, 2))
+    setEditAppURL(res.project.app_url || '')
+    setEditRepoURL(res.project.repo_url || '')
+    setEditComposePath(res.project.compose_path || '')
+    setEditContainers((res.project.containers || []).join(', '))
+    setEditNodeId(res.project.node_ids?.[0] || '')
+    setConfirmDelete(false)
+
     const sRes = await apiFetch<{ items: SecretEntry[] }>(
       `/api/v1/projects/${pid}/secrets${reveal ? '?reveal=1' : ''}`
     )
@@ -78,6 +134,8 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
         body: JSON.stringify({
           name: newName,
           repo_url: newRepo,
+          app_url: newAppURL,
+          compose_path: newComposePath,
           node_ids: newNode ? [newNode] : [],
           containers,
         }),
@@ -86,10 +144,76 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
       setSelectedId(res.project.id)
       setNewName('')
       setNewRepo('')
+      setNewAppURL('')
+      setNewComposePath('')
       setNewContainers('')
       onRefresh()
     } catch (err: any) {
       setActionErr(err?.message || 'Failed to register project')
+    }
+  }
+
+  const handleRunAudit = async () => {
+    if (!detail) return
+    setActionErr('')
+    setAuditing(true)
+    try {
+      const report = await apiFetch<ProjectAuditReport>(
+        `/api/v1/projects/${detail.project.id}/audit`,
+        { method: 'POST' }
+      )
+      setDetail((prev) => (prev ? { ...prev, audit: report } : prev))
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to run project audit')
+    } finally {
+      setAuditing(false)
+    }
+  }
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!detail) return
+    setActionErr('')
+    setSettingsMsg('')
+    setSavingSettings(true)
+    try {
+      const containers = editContainers
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      await apiFetch(`/api/v1/projects/${detail.project.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          app_url: editAppURL.trim(),
+          repo_url: editRepoURL.trim(),
+          compose_path: editComposePath.trim(),
+          node_ids: editNodeId ? [editNodeId] : [],
+          containers,
+        }),
+      })
+      setSettingsMsg('Project settings saved.')
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to update project settings')
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
+  const handleDeleteProject = async () => {
+    if (!detail) return
+    setActionErr('')
+    try {
+      await apiFetch(`/api/v1/projects/${detail.project.id}`, { method: 'DELETE' })
+      setDetail(null)
+      setSelectedId('')
+      setConfirmDelete(false)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to delete project')
     }
   }
 
@@ -153,6 +277,16 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
     }
   }
 
+  const audit = detail?.audit
+  const scoreBadgeClass = (score?: number) => {
+    if (!score) return 'bg-surface-tile text-ink-secondary'
+    if (score >= 85) return 'bg-emerald/15 text-[#1b7a46]'
+    if (score >= 65) return 'bg-amber/25 text-[#9a6700]'
+    return 'bg-vermilion/15 text-vermilion'
+  }
+
+  const sdkOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://your-nodos-host'
+
   return (
     <div className="space-y-6">
       {actionErr && !showCreate && (
@@ -166,7 +300,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
             Project Hub <span className="text-ink-display-muted">({projects.length})</span>
           </h1>
           <p className="text-sm text-ink-secondary">
-            Mandatory nodos.json integration gate, Git deployments, encrypted Secrets Vault, and SDK onboarding.
+            Production readiness audit, live `.env`/TLS security checks, runtime container health, Secrets Vault, and Git deploys.
           </p>
         </div>
         <button
@@ -194,11 +328,18 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
             }`}
           >
             <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="text-base font-semibold">{p.name}</div>
-                <div className="font-mono text-xs text-ink-micro">{p.id}</div>
+              <div className="min-w-0">
+                <div className="truncate text-base font-semibold">{p.name}</div>
+                <div className="truncate font-mono text-xs text-ink-micro">{p.app_url || p.id}</div>
               </div>
-              <StatusBadge status={p.compliance_status} />
+              <div className="flex shrink-0 items-center gap-1.5">
+                {p.last_audit_at ? (
+                  <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${scoreBadgeClass(p.health_score)}`}>
+                    {p.health_score ?? 0}/100
+                  </span>
+                ) : null}
+                <StatusBadge status={p.compliance_status} />
+              </div>
             </div>
             <div className="mt-3 flex items-center gap-2 text-xs text-ink-secondary">
               <span className="rounded-full bg-surface-tile px-2.5 py-0.5">{p.environment}</span>
@@ -214,19 +355,41 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
         <div className="rounded-[32px] border border-hairline bg-surface-outer p-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <FolderGit2 className="h-5 w-5 text-vermilion" />
                 <h2 className="text-2xl font-semibold">{detail.project.name}</h2>
                 <StatusBadge status={detail.project.compliance_status} />
+                {audit && (
+                  <span className={`rounded-full px-3 py-0.5 text-xs font-semibold ${scoreBadgeClass(audit.score)}`}>
+                    Health {audit.score}/100 ({audit.grade})
+                  </span>
+                )}
               </div>
-              <p className="mt-1 font-mono text-xs text-ink-secondary">
-                {detail.project.repo_url || 'No Git URL'} · Key prefix: {detail.project.ingest_key_prefix}
-              </p>
+              <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-xs text-ink-secondary">
+                <span>{detail.project.repo_url || 'No Git URL'}</span>
+                <span>·</span>
+                <span>Key prefix: {detail.project.ingest_key_prefix}</span>
+                {detail.project.app_url && (
+                  <>
+                    <span>·</span>
+                    <a
+                      href={detail.project.app_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-vermilion hover:underline"
+                    >
+                      {detail.project.app_url}
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap rounded-full bg-surface-tile p-1 text-xs font-medium">
               {(
                 [
+                  ['health', 'Health & Audit'],
                   ['topology', 'Topology & nodos.json'],
                   ['deploy', 'Deploy & Rollback'],
                   ['secrets', 'Secrets Vault'],
@@ -248,18 +411,286 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
             </div>
           </div>
 
+          {tab === 'health' && (
+            <div className="mt-6 space-y-5">
+              {/* Audit summary bar */}
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-[24px] border border-hairline bg-canvas p-5">
+                <div className="flex items-center gap-4">
+                  <div className={`flex h-14 w-14 flex-col items-center justify-center rounded-[18px] font-semibold ${scoreBadgeClass(audit?.score)}`}>
+                    <span className="text-xl leading-none">{audit ? audit.score : '--'}</span>
+                    <span className="mt-0.5 text-[10px] uppercase tracking-wider">{audit ? `Grade ${audit.grade}` : 'Unchecked'}</span>
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold text-ink-primary">
+                      Production Readiness & Security Audit
+                    </div>
+                    <div className="mt-1 text-xs text-ink-secondary">
+                      {audit ? (
+                        <span>
+                          {audit.summary.pass} passed · {audit.summary.warn} warnings · {audit.summary.fail} critical · Checked {timeAgo(audit.checked_at)}
+                        </span>
+                      ) : (
+                        'Run an automated check to detect leaked .env/.git files, missing HTTPS/headers, container crashes, unbounded memory, and missing backups.'
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  onClick={handleRunAudit}
+                  disabled={auditing}
+                  className="inline-flex items-center gap-2 rounded-[14px] bg-vermilion px-4 py-2.5 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${auditing ? 'animate-spin' : ''}`} />
+                  {auditing ? 'Auditing...' : 'Run Health & Security Audit'}
+                </button>
+              </div>
+
+              {/* Audit checks grid */}
+              {audit && audit.checks.length > 0 && (
+                <div className="grid gap-3 md:grid-cols-2">
+                  {audit.checks.map((chk) => {
+                    const isFail = chk.status === 'fail'
+                    const isWarn = chk.status === 'warn'
+                    return (
+                      <div
+                        key={chk.id}
+                        className={`rounded-[20px] border p-4 ${
+                          isFail
+                            ? 'border-vermilion/40 bg-canvas'
+                            : isWarn
+                            ? 'border-amber/60 bg-canvas'
+                            : 'border-hairline bg-canvas'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            {isFail ? (
+                              <ShieldAlert className="h-4 w-4 shrink-0 text-vermilion" />
+                            ) : isWarn ? (
+                              <AlertTriangle className="h-4 w-4 shrink-0 text-[#9a6700]" />
+                            ) : (
+                              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#1b7a46]" />
+                            )}
+                            <span className="text-sm font-semibold text-ink-primary">{chk.title}</span>
+                          </div>
+                          <span className="rounded-full bg-surface-tile px-2 py-0.5 text-[11px] font-medium text-ink-secondary">
+                            {chk.category}
+                          </span>
+                        </div>
+                        <p className="mt-2 text-xs leading-relaxed text-ink-secondary">{chk.detail}</p>
+                        {chk.fix && (
+                          <div className="mt-2.5 rounded-[12px] bg-surface-outer px-3 py-2 text-xs text-ink-primary">
+                            <span className="font-semibold">Fix: </span>
+                            {chk.fix}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {/* Live linked containers & API/error summary */}
+              <div className="grid gap-5 lg:grid-cols-2">
+                <div className="rounded-[24px] border border-hairline bg-canvas p-5">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold">Linked Containers ({detail.containers?.length || 0})</h3>
+                    <span className="text-xs text-ink-micro">Matched by container name or label</span>
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {!detail.containers || detail.containers.length === 0 ? (
+                      <p className="text-xs text-ink-secondary">
+                        No active containers matched yet. Map container names below so Nodos tracks crashes and memory limits.
+                      </p>
+                    ) : (
+                      detail.containers.map((c) => (
+                        <div
+                          key={c.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-surface-outer px-3.5 py-2.5 text-xs"
+                        >
+                          <div>
+                            <div className="font-mono font-semibold text-ink-primary">{c.name}</div>
+                            <div className="text-ink-micro">{c.image}</div>
+                          </div>
+                          <div className="flex items-center gap-2 font-mono">
+                            <span>
+                              {c.mem_used_mb.toFixed(0)}MB / {c.mem_limit_mb > 0 ? `${c.mem_limit_mb.toFixed(0)}MB` : 'unbounded'}
+                            </span>
+                            {c.restarts > 0 && (
+                              <span className="rounded-full bg-amber/25 px-2 py-0.5 text-[#9a6700]">
+                                {c.restarts} restarts
+                              </span>
+                            )}
+                            <StatusBadge status={c.state} />
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-[24px] border border-hairline bg-canvas p-5">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold">
+                      Runtime API & Errors ({detail.errors?.length || 0} error groups)
+                    </h3>
+                    <ShieldCheck className="h-4 w-4 text-emerald" />
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {detail.errors && detail.errors.length > 0 ? (
+                      detail.errors.slice(0, 4).map((e) => (
+                        <div key={e.id} className="rounded-[14px] bg-surface-outer px-3.5 py-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-semibold text-vermilion">{e.message}</span>
+                            <span className="shrink-0 font-mono text-ink-micro">{e.count}x</span>
+                          </div>
+                          <div className="mt-0.5 font-mono text-ink-secondary">
+                            {e.method} {e.route} · {timeAgo(e.last_seen_at)}
+                          </div>
+                        </div>
+                      ))
+                    ) : detail.api_metrics && detail.api_metrics.length > 0 ? (
+                      detail.api_metrics.slice(0, 4).map((m, idx) => (
+                        <div key={idx} className="flex items-center justify-between rounded-[14px] bg-surface-outer px-3.5 py-2.5 text-xs font-mono">
+                          <span>
+                            {m.method} {m.route}
+                          </span>
+                          <span className="text-ink-secondary">
+                            {m.total_count} req · {m.err_5xx} 5xx · p95 {Math.round(m.max_p95_ms)}ms
+                          </span>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-xs text-ink-secondary">
+                        No SDK telemetry received yet. Integrate the Go or TypeScript SDK snippet in the SDK tab to track live API latency and uncaught exceptions.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Editable project settings + delete */}
+              <form onSubmit={handleSaveSettings} className="rounded-[24px] border border-hairline bg-canvas p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold">Project Target & Settings</h3>
+                    <p className="text-xs text-ink-secondary">
+                      Configure the public URL and host resources audited for this project.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {!confirmDelete ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(true)}
+                        className="inline-flex items-center gap-1 rounded-[12px] border border-hairline px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-vermilion/40 hover:text-vermilion"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Delete
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleDeleteProject}
+                          className="rounded-[12px] bg-vermilion px-3 py-1.5 text-xs font-semibold text-white"
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDelete(false)}
+                          className="rounded-[12px] bg-surface-tile px-3 py-1.5 text-xs font-medium text-ink-secondary"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={savingSettings}
+                      className="inline-flex items-center gap-1.5 rounded-[12px] bg-dark-base px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {savingSettings ? 'Saving...' : 'Save Settings'}
+                    </button>
+                  </div>
+                </div>
+
+                {settingsMsg && (
+                  <div className="mt-3 rounded-[12px] bg-emerald/15 px-3 py-2 text-xs font-medium text-[#1b7a46]">
+                    {settingsMsg}
+                  </div>
+                )}
+
+                <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <div>
+                    <label className="block text-xs font-medium text-ink-secondary">Live App URL</label>
+                    <input
+                      value={editAppURL}
+                      onChange={(e) => setEditAppURL(e.target.value)}
+                      placeholder="https://app.reynaldirafi.my.id"
+                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-ink-secondary">Target VPS Node</label>
+                    <select
+                      value={editNodeId}
+                      onChange={(e) => setEditNodeId(e.target.value)}
+                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 text-xs text-ink-primary"
+                    >
+                      <option value="">Unassigned</option>
+                      {nodes.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.name} ({n.hostname})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-ink-secondary">Container Names (comma-separated)</label>
+                    <input
+                      value={editContainers}
+                      onChange={(e) => setEditContainers(e.target.value)}
+                      placeholder="web-app, api-server"
+                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-ink-secondary">Git Repository</label>
+                    <input
+                      value={editRepoURL}
+                      onChange={(e) => setEditRepoURL(e.target.value)}
+                      placeholder="https://github.com/user/repo"
+                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-ink-secondary">Docker Compose Path on VPS</label>
+                    <input
+                      value={editComposePath}
+                      onChange={(e) => setEditComposePath(e.target.value)}
+                      placeholder="/opt/my-app/docker-compose.yml"
+                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
+                    />
+                  </div>
+                </div>
+              </form>
+            </div>
+          )}
+
           {tab === 'topology' && (
             <div className="mt-6 grid gap-5 lg:grid-cols-2">
-              <div className="rounded-[24px] bg-graph-paper border border-hairline p-5">
+              <div className="rounded-[24px] border border-hairline bg-graph-paper p-5">
                 <h3 className="text-sm font-semibold">Linked Infrastructure Map</h3>
                 <div className="mt-4 space-y-3 text-xs">
-                  <div className="rounded-[16px] bg-canvas p-3.5 border border-hairline">
+                  <div className="rounded-[16px] border border-hairline bg-canvas p-3.5">
                     <div className="text-ink-micro">Source & Commit</div>
                     <div className="mt-1 font-mono font-semibold">
                       {detail.project.branch} @ {detail.project.active_commit}
                     </div>
                   </div>
-                  <div className="rounded-[16px] bg-canvas p-3.5 border border-hairline">
+                  <div className="rounded-[16px] border border-hairline bg-canvas p-3.5">
                     <div className="text-ink-micro">Target VPS Nodes</div>
                     <div className="mt-1 font-mono">
                       {detail.project.node_ids?.length
@@ -267,7 +698,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                         : 'None linked'}
                     </div>
                   </div>
-                  <div className="rounded-[16px] bg-canvas p-3.5 border border-hairline">
+                  <div className="rounded-[16px] border border-hairline bg-canvas p-3.5">
                     <div className="text-ink-micro">Mapped Containers</div>
                     <div className="mt-1 font-mono">
                       {detail.project.containers?.length
@@ -418,7 +849,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                 title="Go SDK Integration (net/http)"
                 subtitle="github.com/reynboo/nodos/sdk/go"
                 output={`client := nodos.New(nodos.Config{
-  Endpoint:  windowOrEnv("https://your-nodos-host"),
+  Endpoint:  windowOrEnv("${sdkOrigin}"),
   IngestKey: "<YOUR_NODOS_INGEST_KEY>",
   ProjectID: "${detail.project.id}",
 })
@@ -430,7 +861,7 @@ http.ListenAndServe(":8080", client.Middleware(router))`}
                 output={`import { createNodosMiddleware } from './sdk/js'
 
 app.use(createNodosMiddleware({
-  endpoint: process.env.NODOS_ENDPOINT!,
+  endpoint: process.env.NODOS_ENDPOINT || "${sdkOrigin}",
   ingestKey: process.env.NODOS_INGEST_KEY!,
   projectId: "${detail.project.id}",
 }))`}
@@ -469,13 +900,19 @@ app.use(createNodosMiddleware({
                   required
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
-                  placeholder="Project Name (e.g. Billing Core API)"
+                  placeholder="Project Name (e.g. Portfolio Web)"
                   className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
+                />
+                <input
+                  value={newAppURL}
+                  onChange={(e) => setNewAppURL(e.target.value)}
+                  placeholder="Live App URL (e.g. https://reynaldirafi.my.id)"
+                  className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 font-mono text-xs"
                 />
                 <input
                   value={newRepo}
                   onChange={(e) => setNewRepo(e.target.value)}
-                  placeholder="Git Repository (e.g. github.com/user/repo)"
+                  placeholder="Git Repository (e.g. https://github.com/user/repo)"
                   className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
                 />
                 <select
@@ -491,9 +928,15 @@ app.use(createNodosMiddleware({
                   ))}
                 </select>
                 <input
+                  value={newComposePath}
+                  onChange={(e) => setNewComposePath(e.target.value)}
+                  placeholder="Compose Path on VPS (optional, e.g. /opt/app/docker-compose.yml)"
+                  className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 font-mono text-xs"
+                />
+                <input
                   value={newContainers}
                   onChange={(e) => setNewContainers(e.target.value)}
-                  placeholder="Container names comma-separated (e.g. billing-api, billing-worker)"
+                  placeholder="Container names comma-separated (e.g. billing-api, worker)"
                   className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
                 />
                 {actionErr && (

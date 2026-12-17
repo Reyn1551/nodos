@@ -111,11 +111,36 @@ export interface Project {
   containers: string[]
   systemd_units: string[]
   compose_path?: string
+  app_url?: string
+  health_score?: number
+  last_audit_at?: string
   manifest?: Record<string, unknown>
   ingest_key_prefix: string
   compliance_status: 'Connected' | 'Degraded' | 'Stale' | 'Unregistered' | string
   last_heartbeat_at?: string
   created_at: string
+}
+
+export interface ProjectAuditCheck {
+  id: string
+  category: 'Security' | 'Reliability' | 'Maintenance' | string
+  title: string
+  status: 'pass' | 'warn' | 'fail'
+  detail: string
+  fix?: string
+}
+
+export interface ProjectAuditReport {
+  score: number
+  grade: string
+  checked_at: string
+  app_url?: string
+  summary: {
+    pass: number
+    warn: number
+    fail: number
+  }
+  checks: ProjectAuditCheck[]
 }
 
 export interface ContainerRecord {
