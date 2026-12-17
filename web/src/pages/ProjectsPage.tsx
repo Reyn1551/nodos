@@ -362,9 +362,9 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
 
       {/* Project detail */}
       {detail && (
-        <div className="rounded-[32px] border border-hairline bg-surface-outer p-6">
+        <div className="min-w-0 rounded-[24px] border border-hairline bg-surface-outer p-4 sm:rounded-[32px] sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2.5">
                 <FolderGit2 className="h-5 w-5 text-vermilion" />
                 <h2 className="text-2xl font-semibold">{detail.project.name}</h2>
@@ -396,7 +396,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
               </div>
             </div>
 
-            <div className="flex flex-wrap rounded-full bg-surface-tile p-1 text-xs font-medium">
+            <div className="no-scrollbar flex max-w-full overflow-x-auto rounded-full bg-surface-tile p-1 text-xs font-medium">
               {(
                 [
                   ['health', 'Health & Audit'],
@@ -409,7 +409,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                 <button
                   key={k}
                   onClick={() => setTab(k)}
-                  className={`rounded-full px-3.5 py-1.5 transition ${
+                  className={`shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 transition ${
                     tab === k
                       ? 'bg-canvas font-semibold text-ink-primary shadow-xs'
                       : 'text-ink-secondary hover:text-ink-primary'
@@ -736,7 +736,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                 </div>
               </div>
 
-              <div className="rounded-[24px] bg-canvas p-5">
+              <div className="overflow-x-auto rounded-[24px] bg-canvas p-4 sm:p-5">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold">nodos.json Manifest</h3>
                   <button
@@ -776,7 +776,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
 
               {deployLog && <TerminalPanel title="Latest Deploy Output" output={deployLog} />}
 
-              <div className="rounded-[24px] bg-canvas p-5">
+              <div className="overflow-x-auto rounded-[24px] bg-canvas p-4 sm:p-5">
                 <h3 className="text-sm font-semibold">Deployment History</h3>
                 <div className="mt-3 space-y-2">
                   {detail.deployments.length === 0 ? (
@@ -843,7 +843,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                 </button>
               </form>
 
-              <div className="rounded-[24px] bg-canvas p-5">
+              <div className="overflow-x-auto rounded-[24px] bg-canvas p-4 sm:p-5">
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-hairline text-ink-micro">
                     <tr>

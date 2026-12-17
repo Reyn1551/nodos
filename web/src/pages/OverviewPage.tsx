@@ -76,12 +76,12 @@ export function OverviewPage({
     <div className="space-y-8">
       <section className="flex flex-col justify-between gap-4 pt-2 sm:flex-row sm:items-end">
         <div>
-          <h1 className="text-4xl font-medium leading-[1.05] tracking-tight text-ink-primary sm:text-5xl">
+          <h1 className="text-3xl font-medium leading-[1.08] tracking-tight text-ink-primary sm:text-5xl">
             Fleet control in{' '}
             <span className="text-ink-display-muted">real-time clarity.</span>
           </h1>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={() => onNavigate('projects')}
             className="rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm font-medium text-ink-primary transition hover:bg-hairline"
@@ -99,7 +99,7 @@ export function OverviewPage({
 
       {/* Asymmetric Bento 2/3 + 1/3 Light Ramos Surface */}
       <section className="grid gap-5 lg:grid-cols-3">
-        <div className="space-y-6 rounded-[28px] border border-hairline bg-canvas p-6 shadow-card-float lg:col-span-2">
+        <div className="min-w-0 space-y-6 rounded-[24px] border border-hairline bg-canvas p-4 shadow-card-float sm:rounded-[28px] sm:p-6 lg:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-medium text-ink-primary">
@@ -316,7 +316,7 @@ export function OverviewPage({
       </section>
 
       {/* Project Compliance Strip */}
-      <section className="rounded-[36px] border border-hairline bg-graph-paper p-6 sm:p-8">
+      <section className="rounded-[24px] border border-hairline bg-graph-paper p-4 sm:rounded-[36px] sm:p-8">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-2xl font-medium tracking-tight text-ink-primary">
@@ -391,7 +391,7 @@ export function OverviewPage({
       </section>
 
       {/* Expandable Incidents Accordion */}
-      <section className="rounded-[28px] border border-hairline bg-canvas p-6">
+      <section className="rounded-[24px] border border-hairline bg-canvas p-4 sm:rounded-[28px] sm:p-6">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-lg font-medium text-ink-primary">Active incidents</h2>

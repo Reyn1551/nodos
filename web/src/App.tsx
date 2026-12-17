@@ -263,7 +263,7 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen bg-canvas pb-16">
+    <div className="min-h-screen overflow-x-hidden bg-canvas pb-16">
       <Navbar
         activePage={page}
         onNavigate={setPage}
@@ -296,7 +296,7 @@ export function App() {
         user={user}
       />
 
-      <main className="mx-auto mt-8 max-w-[1440px] px-4 sm:px-6">
+      <main className="mx-auto mt-5 max-w-[1440px] px-3 sm:mt-8 sm:px-6">
         {page === 'overview' && (
           <OverviewPage
             stats={overview}
