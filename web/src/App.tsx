@@ -326,7 +326,7 @@ export function App() {
           <ProjectsPage projects={projects} nodes={nodes} onRefresh={refreshAll} />
         )}
         {page === 'docker' && (
-          <DockerPage containers={containers} nodes={nodes} onRefresh={refreshAll} />
+          <DockerPage containers={containers} nodes={nodes} projects={projects} onRefresh={refreshAll} />
         )}
         {page === 'databases' && (
           <DatabasesPage

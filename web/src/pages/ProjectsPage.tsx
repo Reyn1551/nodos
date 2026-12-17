@@ -16,6 +16,9 @@ import {
   Trash2,
   Save,
   Radar,
+  Link2,
+  Unlink,
+  Wrench,
 } from 'lucide-react'
 import {
   APIEndpoint,
@@ -81,6 +84,8 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const [auditing, setAuditing] = useState(false)
   const [discovering, setDiscovering] = useState(false)
   const [discoverMsg, setDiscoverMsg] = useState('')
+  const [linkingDocker, setLinkingDocker] = useState(false)
+  const [dockerLinkMsg, setDockerLinkMsg] = useState('')
 
   // Secret form
   const [secKey, setSecKey] = useState('')
@@ -125,6 +130,9 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
 
   useEffect(() => {
     if (selectedId) {
+      setDiscoverMsg('')
+      setDockerLinkMsg('')
+      setSettingsMsg('')
       loadDetail(selectedId, revealSecrets).catch(() => {})
     }
   }, [selectedId, revealSecrets])
@@ -214,6 +222,44 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
       onRefresh()
     } catch (err: any) {
       setActionErr(err?.message || 'Failed to remove endpoint')
+    }
+  }
+
+  const handleAutoLinkDocker = async () => {
+    if (!detail) return
+    setActionErr('')
+    setDockerLinkMsg('')
+    setLinkingDocker(true)
+    try {
+      const res = await apiFetch<{
+        linked_count: number
+        existing_count: number
+        total_count: number
+      }>(`/api/v1/projects/${detail.project.id}/auto-link-docker`, { method: 'POST' })
+      setDockerLinkMsg(
+        `Auto-linked ${res.linked_count} container(s) · ${res.total_count} connected.`
+      )
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to auto-link project containers')
+    } finally {
+      setLinkingDocker(false)
+    }
+  }
+
+  const handleUnlinkContainer = async (containerRowId: string) => {
+    if (!detail) return
+    setActionErr('')
+    try {
+      await apiFetch(`/api/v1/docker/containers/${containerRowId}/project`, {
+        method: 'PATCH',
+        body: JSON.stringify({ project_id: '' }),
+      })
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to unlink container')
     }
   }
 
@@ -324,6 +370,35 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   }
 
   const audit = detail?.audit
+  const issues = (audit?.checks || [])
+    .filter((chk) => chk.status !== 'pass')
+    .sort((a, b) => (a.status === 'fail' ? 0 : 1) - (b.status === 'fail' ? 0 : 1))
+
+  const scrollToElement = (elId: string) => {
+    setTab('health')
+    setTimeout(() => {
+      document.getElementById(elId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 50)
+  }
+
+  const resolveIssueAction = (chkId: string): { label: string; onClick: () => void } | null => {
+    if (chkId === 'container_health') {
+      return { label: 'Auto-Link Docker', onClick: handleAutoLinkDocker }
+    }
+    if (chkId === 'synthetic_uptime') {
+      return { label: 'Auto-Detect APIs', onClick: handleDiscoverAPIs }
+    }
+    if (chkId === 'deploy_hygiene') {
+      return { label: 'Open Secrets Vault', onClick: () => setTab('secrets') }
+    }
+    if (chkId === 'runtime_errors') {
+      return { label: 'SDK Snippets', onClick: () => setTab('sdk') }
+    }
+    if (chkId === 'live_url' || chkId === 'vps_health' || chkId === 'source_hygiene') {
+      return { label: 'Edit Settings', onClick: () => scrollToElement('project-settings') }
+    }
+    return null
+  }
   const scoreBadgeClass = (score?: number) => {
     if (!score) return 'bg-surface-tile text-ink-secondary'
     if (score >= 85) return 'bg-emerald/15 text-[#1b7a46]'
@@ -415,6 +490,15 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                     Health {audit.score}/100 ({audit.grade})
                   </span>
                 )}
+                {issues.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => scrollToElement('project-recommendations')}
+                    className="rounded-full bg-amber/25 px-3 py-0.5 text-xs font-semibold text-[#9a6700] transition hover:bg-amber/40"
+                  >
+                    {issues.length} issue(s) to fix
+                  </button>
+                )}
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-xs text-ink-secondary">
                 <span>{detail.project.repo_url || 'No Git URL'}</span>
@@ -487,6 +571,16 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {detail.project.project_type !== 'static' && (
+                    <button
+                      onClick={handleAutoLinkDocker}
+                      disabled={linkingDocker}
+                      className="inline-flex items-center gap-2 rounded-[14px] border border-hairline bg-surface-outer px-4 py-2.5 text-xs font-semibold text-ink-primary transition hover:bg-surface-tile disabled:opacity-50"
+                    >
+                      <Link2 className={`h-3.5 w-3.5 text-vermilion ${linkingDocker ? 'animate-spin' : ''}`} />
+                      {linkingDocker ? 'Linking...' : 'Auto-Link Docker'}
+                    </button>
+                  )}
                   <button
                     onClick={handleDiscoverAPIs}
                     disabled={discovering}
@@ -509,6 +603,11 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
               {discoverMsg && (
                 <div className="rounded-[14px] bg-emerald/15 px-4 py-2.5 text-xs font-medium text-[#1b7a46]">
                   {discoverMsg}
+                </div>
+              )}
+              {dockerLinkMsg && (
+                <div className="rounded-[14px] bg-emerald/15 px-4 py-2.5 text-xs font-medium text-[#1b7a46]">
+                  {dockerLinkMsg}
                 </div>
               )}
 
@@ -554,6 +653,93 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                       </div>
                     )
                   })}
+                </div>
+              )}
+
+              {/* Issues & Fix Recommendations */}
+              {audit && (
+                <div
+                  id="project-recommendations"
+                  className="min-w-0 rounded-[24px] border border-hairline bg-canvas p-4 sm:p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Wrench className="h-4 w-4 text-vermilion" />
+                      <h3 className="text-sm font-semibold text-ink-primary">
+                        Issues & Fix Recommendations ({issues.length})
+                      </h3>
+                    </div>
+                    <span className="text-xs text-ink-micro">
+                      Prioritized by severity from the latest audit
+                    </span>
+                  </div>
+
+                  {issues.length === 0 ? (
+                    <div className="mt-3 flex items-center gap-2.5 rounded-[16px] bg-emerald/15 px-4 py-3 text-xs font-medium text-[#1b7a46]">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      All security, reliability, and maintenance checks passed. Zero critical or warning issues found.
+                    </div>
+                  ) : (
+                    <div className="mt-3 space-y-3">
+                      {issues.map((chk, idx) => {
+                        const isFail = chk.status === 'fail'
+                        const act = resolveIssueAction(chk.id)
+                        return (
+                          <div
+                            key={chk.id}
+                            className={`rounded-[18px] border p-4 text-xs ${
+                              isFail
+                                ? 'border-vermilion/40 bg-surface-outer'
+                                : 'border-amber/60 bg-surface-outer'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-canvas font-mono text-[11px] font-semibold text-ink-primary">
+                                  {idx + 1}
+                                </span>
+                                <span
+                                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                    isFail
+                                      ? 'bg-vermilion/15 text-vermilion'
+                                      : 'bg-amber/25 text-[#9a6700]'
+                                  }`}
+                                >
+                                  {isFail ? 'Critical' : 'Warning'}
+                                </span>
+                                <span className="rounded-full bg-surface-tile px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary">
+                                  {chk.category}
+                                </span>
+                                <span className="font-semibold text-ink-primary">{chk.title}</span>
+                              </div>
+                              {act && (
+                                <button
+                                  type="button"
+                                  onClick={act.onClick}
+                                  className="shrink-0 rounded-[12px] border border-hairline bg-canvas px-3 py-1.5 text-[11px] font-semibold text-ink-primary transition hover:border-vermilion/40 hover:text-vermilion"
+                                >
+                                  {act.label}
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="mt-2.5 space-y-1.5">
+                              <p className="text-ink-secondary">
+                                <span className="font-semibold text-ink-primary">Issue: </span>
+                                {chk.detail}
+                              </p>
+                              {chk.fix && (
+                                <p className="rounded-[12px] bg-canvas px-3 py-2 text-ink-primary">
+                                  <span className="font-semibold">Recommended Fix: </span>
+                                  {chk.fix}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -609,14 +795,25 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
               {detail.project.project_type !== 'static' && (
                 <div className="grid gap-5 lg:grid-cols-2">
                 <div className="rounded-[24px] border border-hairline bg-canvas p-5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold">Linked Containers ({detail.containers?.length || 0})</h3>
-                    <span className="text-xs text-ink-micro">Matched by container name or label</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold">Linked Containers ({detail.containers?.length || 0})</h3>
+                      <span className="text-xs text-ink-micro">Matched by container name, image, or label</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleAutoLinkDocker}
+                      disabled={linkingDocker}
+                      className="inline-flex items-center gap-1.5 rounded-[12px] border border-hairline bg-surface-outer px-3 py-1.5 text-xs font-medium text-ink-primary hover:bg-surface-tile disabled:opacity-50"
+                    >
+                      <Link2 className={`h-3.5 w-3.5 text-vermilion ${linkingDocker ? 'animate-spin' : ''}`} />
+                      {linkingDocker ? 'Linking...' : 'Auto-Link Docker'}
+                    </button>
                   </div>
                   <div className="mt-3 space-y-2">
                     {!detail.containers || detail.containers.length === 0 ? (
                       <p className="text-xs text-ink-secondary">
-                        No active containers matched yet. Map container names below so Nodos tracks crashes and memory limits.
+                        No active containers matched yet. Click Auto-Link Docker or map container names below so Nodos tracks crashes and memory limits.
                       </p>
                     ) : (
                       detail.containers.map((c) => (
@@ -624,9 +821,9 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                           key={c.id}
                           className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-surface-outer px-3.5 py-2.5 text-xs"
                         >
-                          <div>
-                            <div className="font-mono font-semibold text-ink-primary">{c.name}</div>
-                            <div className="text-ink-micro">{c.image}</div>
+                          <div className="min-w-0">
+                            <div className="truncate font-mono font-semibold text-ink-primary">{c.name}</div>
+                            <div className="truncate text-ink-micro">{c.image}</div>
                           </div>
                           <div className="flex items-center gap-2 font-mono">
                             <span>
@@ -638,6 +835,14 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                               </span>
                             )}
                             <StatusBadge status={c.state} />
+                            <button
+                              type="button"
+                              onClick={() => handleUnlinkContainer(c.id)}
+                              title="Unlink container from project"
+                              className="rounded p-1 text-ink-micro hover:text-vermilion"
+                            >
+                              <Unlink className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </div>
                       ))
@@ -687,7 +892,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
               )}
 
               {/* Editable project settings + delete */}
-              <form onSubmit={handleSaveSettings} className="rounded-[24px] border border-hairline bg-canvas p-5">
+              <form id="project-settings" onSubmit={handleSaveSettings} className="rounded-[24px] border border-hairline bg-canvas p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold">Project Target & Settings</h3>
