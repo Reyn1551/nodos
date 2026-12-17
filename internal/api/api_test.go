@@ -716,3 +716,69 @@ func TestProjectHealthAuditAndSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
+	handler, st, _, tm := setupTestServerFull(t)
+	ctx := t.Context()
+
+	rawBT, _, err := st.CreateBootstrapToken(ctx, "proc-node", "owner")
+	if err != nil {
+		t.Fatalf("bootstrap token: %v", err)
+	}
+	node, _, err := st.ConsumeBootstrapTokenAndEnroll(ctx, rawBT, "proc-host", "proc-node")
+	if err != nil {
+		t.Fatalf("enroll node: %v", err)
+	}
+
+	opTok, _ := tm.SignToken("u-op", "op@nodos.local", "Operator", "operator", time.Hour)
+	// Operator cannot call process_stop_permanent
+	opRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+node.ID+"/command", opTok, nil, map[string]any{
+		"action": "process_stop_permanent", "target": "1234", "args": map[string]string{"password": "nodos-admin-123"},
+	})
+	if opRR.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator, got %d", opRR.Code)
+	}
+
+	// Sign in real seeded owner so UserID exists in DB
+	loginRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
+		"email": "admin@nodos.local", "password": "nodos-admin-123",
+	})
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(loginRR.Body.Bytes(), &loginRes)
+
+	// Empty or wrong password -> 401
+	wrongRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+node.ID+"/command", loginRes.Token, nil, map[string]any{
+		"action": "process_stop_permanent", "target": "1234", "args": map[string]string{"password": "wrong-password"},
+	})
+	if wrongRR.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong password, got %d (%s)", wrongRR.Code, wrongRR.Body.String())
+	}
+
+	// PID 1 -> 400
+	pid1RR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+node.ID+"/command", loginRes.Token, nil, map[string]any{
+		"action": "process_stop_permanent", "target": "1", "args": map[string]string{"password": "nodos-admin-123"},
+	})
+	if pid1RR.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on PID 1, got %d", pid1RR.Code)
+	}
+
+	// Valid owner password passes gate (returns 503 because test node agent is not connected via WS) and must scrub password from audit logs
+	okGateRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+node.ID+"/command", loginRes.Token, nil, map[string]any{
+		"action": "process_stop_permanent", "target": "4321", "args": map[string]string{"password": "nodos-admin-123"},
+	})
+	if okGateRR.Code == http.StatusUnauthorized || okGateRR.Code == http.StatusForbidden || okGateRR.Code == http.StatusBadRequest {
+		t.Fatalf("expected valid password to pass auth/validation gate, got %d (%s)", okGateRR.Code, okGateRR.Body.String())
+	}
+
+	logs, err := st.ListAuditLogs(ctx, 20)
+	if err != nil {
+		t.Fatalf("list audit logs: %v", err)
+	}
+	for _, entry := range logs {
+		if strings.Contains(entry.Details, "nodos-admin-123") {
+			t.Fatalf("audit log must never contain plaintext password: %+v", entry)
+		}
+	}
+}

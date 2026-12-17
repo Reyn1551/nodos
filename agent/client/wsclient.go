@@ -503,8 +503,19 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 			resp.Error = err.Error()
 			return resp
 		}
+		r.invalidateCache("all")
 		resp.Success = true
 		resp.Stdout = fmt.Sprintf("sent signal to pid %d", pid)
+
+	case "process_stop_permanent":
+		out, err := r.stopProcessPermanently(ctx, req.Target)
+		resp.Stdout = out
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		r.invalidateCache("all")
+		resp.Success = true
 
 	case "shell_exec":
 		cmdText := req.Target
@@ -603,6 +614,100 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 		resp.Error = "unknown command action: " + req.Action
 	}
 	return resp
+}
+
+func (r *Runner) stopProcessPermanently(ctx context.Context, targetPID string) (string, error) {
+	pid, err := strconv.Atoi(strings.TrimSpace(targetPID))
+	if err != nil || pid <= 1 || pid == os.Getpid() {
+		return "", errors.New("cannot stop PID 1 or active nodos-agent process")
+	}
+	procBase := strings.TrimSpace(os.Getenv("NODOS_HOST_PROC"))
+	if procBase == "" {
+		procBase = "/proc"
+	}
+	commBytes, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
+	comm := strings.TrimSpace(string(commBytes))
+	if isProtectedProcess(comm) {
+		return "", fmt.Errorf("protected core system process (%s) cannot be stopped from Nodos", comm)
+	}
+	cgroupBytes, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cgroup"))
+	if unit := extractSystemdUnitFromCgroup(string(cgroupBytes)); unit != "" {
+		if isProtectedSystemdUnit(unit) {
+			return "", fmt.Errorf("protected systemd unit (%s) cannot be disabled from Nodos", unit)
+		}
+		if err := security.ValidateUnitName(unit); err != nil {
+			return "", err
+		}
+		cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(cmdCtx, "systemctl", "disable", "--now", unit).CombinedOutput()
+		if err != nil {
+			return string(out), fmt.Errorf("systemctl disable --now %s failed: %w", unit, err)
+		}
+		return fmt.Sprintf("permanently disabled and stopped systemd unit %s (PID %d, %s)\n%s", unit, pid, comm, strings.TrimSpace(string(out))), nil
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		return "", err
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		time.Sleep(150 * time.Millisecond)
+		if err := syscall.Kill(pid, 0); err != nil {
+			return fmt.Sprintf("terminated standalone process PID %d (%s) with SIGTERM", pid, comm), nil
+		}
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return "", err
+	}
+	return fmt.Sprintf("force-killed standalone process PID %d (%s) with SIGKILL", pid, comm), nil
+}
+
+func isProtectedProcess(comm string) bool {
+	switch strings.ToLower(strings.TrimSpace(comm)) {
+	case "systemd", "init", "sshd", "nodos-agent", "cloudflared", "dockerd", "containerd", "dbus-daemon", "systemd-journald", "systemd-udevd", "systemd-logind":
+		return true
+	default:
+		return false
+	}
+}
+
+func isProtectedSystemdUnit(unit string) bool {
+	low := strings.ToLower(strings.TrimSpace(unit))
+	if strings.HasPrefix(low, "systemd-") || strings.HasPrefix(low, "user@") || strings.HasPrefix(low, "getty@") {
+		return true
+	}
+	switch low {
+	case "ssh.service", "sshd.service", "nodos-agent.service", "cloudflared.service", "docker.service", "containerd.service", "dbus.service":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractSystemdUnitFromCgroup(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		cgPath := parts[2]
+		if !strings.Contains(cgPath, "/system.slice/") {
+			continue
+		}
+		segs := strings.Split(cgPath, "/")
+		for i := len(segs) - 1; i >= 0; i-- {
+			seg := strings.TrimSpace(segs[i])
+			if strings.HasSuffix(seg, ".service") {
+				return seg
+			}
+		}
+	}
+	return ""
 }
 
 func stripSudoPrefix(cmdText string, isRoot bool) string {

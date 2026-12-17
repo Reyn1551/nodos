@@ -23,3 +23,39 @@ func TestStripSudoPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractSystemdUnitAndProtection(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "cgroup v2 system service",
+			raw:  "0::/system.slice/harvester.service\n",
+			want: "harvester.service",
+		},
+		{
+			name: "user session process returns empty",
+			raw:  "0::/user.slice/user-1000.slice/session-12.scope\n",
+			want: "",
+		},
+		{
+			name: "docker container returns empty",
+			raw:  "0::/system.slice/docker-abc123.scope\n",
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		if got := extractSystemdUnitFromCgroup(tc.raw); got != tc.want {
+			t.Fatalf("%s: got %q want %q", tc.name, got, tc.want)
+		}
+	}
+
+	if !isProtectedProcess("nodos-agent") || !isProtectedProcess("sshd") || isProtectedProcess("python3") {
+		t.Fatal("expected nodos-agent and sshd to be protected, and python3 to be stoppable")
+	}
+	if !isProtectedSystemdUnit("nodos-agent.service") || !isProtectedSystemdUnit("cloudflared.service") || isProtectedSystemdUnit("harvester.service") {
+		t.Fatal("expected core units to be protected, and harvester.service to be stoppable")
+	}
+}

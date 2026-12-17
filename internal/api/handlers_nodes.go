@@ -215,6 +215,30 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "signal must be SIGTERM or SIGKILL")
 			return
 		}
+	case "process_stop_permanent":
+		if claims == nil || (!strings.EqualFold(claims.Role, "owner") && !strings.EqualFold(claims.Role, "admin")) {
+			writeError(w, http.StatusForbidden, "process_stop_permanent requires owner or admin role")
+			return
+		}
+		pid, err := strconv.Atoi(req.Target)
+		if err != nil || pid <= 1 {
+			writeError(w, http.StatusBadRequest, "invalid target pid")
+			return
+		}
+		password := ""
+		if req.Args != nil {
+			password = req.Args["password"]
+			delete(req.Args, "password")
+		}
+		if password == "" {
+			writeError(w, http.StatusUnauthorized, "account password is required")
+			return
+		}
+		u, uerr := s.store.GetUserByID(r.Context(), claims.UserID)
+		if uerr != nil || !auth.VerifyPassword(password, u.PasswordHash) {
+			writeError(w, http.StatusUnauthorized, "invalid account password")
+			return
+		}
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported node action")
 		return
