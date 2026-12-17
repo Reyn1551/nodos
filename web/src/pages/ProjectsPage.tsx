@@ -15,8 +15,10 @@ import {
   ExternalLink,
   Trash2,
   Save,
+  Radar,
 } from 'lucide-react'
 import {
+  APIEndpoint,
   APIMetricAggregate,
   ContainerRecord,
   Deployment,
@@ -42,6 +44,7 @@ interface ProjectDetailPayload {
   api_metrics?: APIMetricAggregate[]
   errors?: ErrorGroup[]
   containers?: ContainerRecord[]
+  endpoints?: APIEndpoint[]
   audit?: ProjectAuditReport | null
 }
 
@@ -74,8 +77,10 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const [settingsMsg, setSettingsMsg] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
 
-  // Audit state
+  // Audit & auto-discovery state
   const [auditing, setAuditing] = useState(false)
+  const [discovering, setDiscovering] = useState(false)
+  const [discoverMsg, setDiscoverMsg] = useState('')
 
   // Secret form
   const [secKey, setSecKey] = useState('')
@@ -173,6 +178,42 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
       setActionErr(err?.message || 'Failed to run project audit')
     } finally {
       setAuditing(false)
+    }
+  }
+
+  const handleDiscoverAPIs = async () => {
+    if (!detail) return
+    setActionErr('')
+    setDiscoverMsg('')
+    setDiscovering(true)
+    try {
+      const res = await apiFetch<{
+        added_count: number
+        existing_count: number
+        total_count: number
+        sources?: string[]
+        endpoints?: APIEndpoint[]
+      }>(`/api/v1/projects/${detail.project.id}/discover-apis`, { method: 'POST' })
+      const srcNote = res.sources && res.sources.length > 0 ? ` (${res.sources.join(', ')})` : ''
+      setDiscoverMsg(`Auto-detected ${res.added_count} new endpoint(s)${srcNote} · ${res.total_count} monitored.`)
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to auto-detect project APIs')
+    } finally {
+      setDiscovering(false)
+    }
+  }
+
+  const handleRemoveEndpoint = async (epId: string) => {
+    if (!detail) return
+    setActionErr('')
+    try {
+      await apiFetch(`/api/v1/apis/${epId}`, { method: 'DELETE' })
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to remove endpoint')
     }
   }
 
@@ -445,15 +486,31 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                     </div>
                   </div>
                 </div>
-                <button
-                  onClick={handleRunAudit}
-                  disabled={auditing}
-                  className="inline-flex items-center gap-2 rounded-[14px] bg-vermilion px-4 py-2.5 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${auditing ? 'animate-spin' : ''}`} />
-                  {auditing ? 'Auditing...' : 'Run Health & Security Audit'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={handleDiscoverAPIs}
+                    disabled={discovering}
+                    className="inline-flex items-center gap-2 rounded-[14px] border border-hairline bg-surface-outer px-4 py-2.5 text-xs font-semibold text-ink-primary transition hover:bg-surface-tile disabled:opacity-50"
+                  >
+                    <Radar className={`h-3.5 w-3.5 text-vermilion ${discovering ? 'animate-spin' : ''}`} />
+                    {discovering ? 'Scanning...' : 'Auto-Detect APIs'}
+                  </button>
+                  <button
+                    onClick={handleRunAudit}
+                    disabled={auditing}
+                    className="inline-flex items-center gap-2 rounded-[14px] bg-vermilion px-4 py-2.5 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${auditing ? 'animate-spin' : ''}`} />
+                    {auditing ? 'Auditing...' : 'Run Health & Security Audit'}
+                  </button>
+                </div>
               </div>
+
+              {discoverMsg && (
+                <div className="rounded-[14px] bg-emerald/15 px-4 py-2.5 text-xs font-medium text-[#1b7a46]">
+                  {discoverMsg}
+                </div>
+              )}
 
               {/* Audit checks grid */}
               {audit && audit.checks.length > 0 && (
@@ -499,6 +556,54 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                   })}
                 </div>
               )}
+
+              {/* Monitored Endpoints & Auto-Discovered Routes */}
+              <div className="min-w-0 rounded-[24px] border border-hairline bg-canvas p-4 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold">
+                      Monitored Endpoints & APIs ({detail.endpoints?.length || 0})
+                    </h3>
+                    <p className="text-xs text-ink-secondary">
+                      Automatically discovered from App URL, OpenAPI specs, health probes, sitemap, and SDK routes.
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 space-y-2">
+                  {!detail.endpoints || detail.endpoints.length === 0 ? (
+                    <p className="text-xs text-ink-secondary">
+                      No endpoints tracked yet. Click <span className="font-semibold">Auto-Detect APIs</span> above to automatically discover and monitor routes for this project.
+                    </p>
+                  ) : (
+                    detail.endpoints.map((ep) => (
+                      <div
+                        key={ep.id}
+                        className="flex flex-col gap-2 rounded-[14px] bg-surface-outer px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-ink-primary">{ep.name}</div>
+                          <div className="truncate font-mono text-[11px] text-ink-secondary">
+                            {ep.method} {ep.url}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2 font-mono">
+                          <StatusBadge status={ep.status} />
+                          <span className="text-ink-secondary">{ep.last_status_code || '-'}</span>
+                          <span className="text-ink-micro">{ep.last_latency_ms.toFixed(0)}ms</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveEndpoint(ep.id)}
+                            title="Remove endpoint"
+                            className="rounded p-1 text-ink-micro hover:text-vermilion"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
 
               {/* Live linked containers & API/error summary (VPS/full-stack projects) */}
               {detail.project.project_type !== 'static' && (
