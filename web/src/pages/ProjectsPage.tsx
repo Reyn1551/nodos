@@ -19,11 +19,16 @@ import {
   Link2,
   Unlink,
   Wrench,
+  Database,
+  Activity,
+  Download,
 } from 'lucide-react'
 import {
   APIEndpoint,
   APIMetricAggregate,
   ContainerRecord,
+  DatabaseRecord,
+  DBBackup,
   Deployment,
   ErrorGroup,
   Project,
@@ -31,9 +36,10 @@ import {
   SecretEntry,
   VPSNode,
 } from '../types'
-import { apiFetch, timeAgo } from '../lib/api'
+import { apiFetch, formatBytes, timeAgo } from '../lib/api'
 import { StatusBadge } from '../components/Charts'
 import { TerminalPanel } from '../components/TerminalPanel'
+import { ConfirmModal } from '../components/ConfirmModal'
 
 interface ProjectsPageProps {
   projects: Project[]
@@ -48,6 +54,7 @@ interface ProjectDetailPayload {
   errors?: ErrorGroup[]
   containers?: ContainerRecord[]
   endpoints?: APIEndpoint[]
+  databases?: DatabaseRecord[]
   audit?: ProjectAuditReport | null
 }
 
@@ -86,6 +93,13 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const [discoverMsg, setDiscoverMsg] = useState('')
   const [linkingDocker, setLinkingDocker] = useState(false)
   const [dockerLinkMsg, setDockerLinkMsg] = useState('')
+  const [discoveringDB, setDiscoveringDB] = useState(false)
+  const [dbActionMsg, setDbActionMsg] = useState('')
+  const [checkingDBId, setCheckingDBId] = useState('')
+  const [backingUpDBId, setBackingUpDBId] = useState('')
+  const [expandedDBId, setExpandedDBId] = useState('')
+  const [dbBackups, setDbBackups] = useState<Record<string, DBBackup[]>>({})
+  const [restoreTarget, setRestoreTarget] = useState<{ db: DatabaseRecord; backup: DBBackup } | null>(null)
 
   // Secret form
   const [secKey, setSecKey] = useState('')
@@ -132,6 +146,8 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
     if (selectedId) {
       setDiscoverMsg('')
       setDockerLinkMsg('')
+      setDbActionMsg('')
+      setExpandedDBId('')
       setSettingsMsg('')
       loadDetail(selectedId, revealSecrets).catch(() => {})
     }
@@ -263,6 +279,122 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
     }
   }
 
+  const handleDiscoverDatabases = async () => {
+    if (!detail) return
+    setActionErr('')
+    setDbActionMsg('')
+    setDiscoveringDB(true)
+    try {
+      const res = await apiFetch<{
+        added_count: number
+        existing_count: number
+        total_count: number
+      }>(`/api/v1/projects/${detail.project.id}/discover-databases`, { method: 'POST' })
+      setDbActionMsg(
+        `Auto-detected ${res.added_count} new database(s) · ${res.total_count} monitored.`
+      )
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to auto-detect project databases')
+    } finally {
+      setDiscoveringDB(false)
+    }
+  }
+
+  const handleCheckDBHealth = async (db: DatabaseRecord) => {
+    if (!detail) return
+    setActionErr('')
+    setDbActionMsg('')
+    setCheckingDBId(db.id)
+    try {
+      const res = await apiFetch<{ database: DatabaseRecord; health?: { detail?: string; status?: string } }>(
+        `/api/v1/databases/${db.id}/health`,
+        { method: 'POST' }
+      )
+      setDbActionMsg(`${db.name}: ${res.health?.detail || res.database.status}`)
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || `Health check failed for ${db.name}`)
+    } finally {
+      setCheckingDBId('')
+    }
+  }
+
+  const loadDBBackups = async (dbId: string) => {
+    const res = await apiFetch<{ items: DBBackup[] }>(`/api/v1/databases/${dbId}/backups`)
+    setDbBackups((prev) => ({ ...prev, [dbId]: res.items || [] }))
+  }
+
+  const handleBackupDB = async (db: DatabaseRecord) => {
+    if (!detail) return
+    setActionErr('')
+    setDbActionMsg('')
+    setBackingUpDBId(db.id)
+    try {
+      const res = await apiFetch<{ backup?: DBBackup; response?: { error?: string } }>(
+        `/api/v1/databases/${db.id}/backups`,
+        { method: 'POST' }
+      )
+      if (res.backup?.status === 'failed') {
+        setActionErr(res.backup.error_msg || `Backup failed for ${db.name}`)
+      } else {
+        setDbActionMsg(`Encrypted snapshot created for ${db.name}.`)
+      }
+      setExpandedDBId(db.id)
+      await loadDBBackups(db.id)
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || `Backup failed for ${db.name}`)
+    } finally {
+      setBackingUpDBId('')
+    }
+  }
+
+  const toggleDBBackups = async (dbId: string) => {
+    if (expandedDBId === dbId) {
+      setExpandedDBId('')
+      return
+    }
+    setExpandedDBId(dbId)
+    try {
+      await loadDBBackups(dbId)
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to load backup snapshots')
+    }
+  }
+
+  const handleRestoreDB = async () => {
+    if (!detail || !restoreTarget) return
+    setActionErr('')
+    setDbActionMsg('')
+    try {
+      const res = await apiFetch<{ success?: boolean; stdout?: string; error?: string }>(
+        `/api/v1/databases/${restoreTarget.db.id}/restore`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            backup_path: restoreTarget.backup.file_path,
+            confirm_name: restoreTarget.db.db_name,
+          }),
+        }
+      )
+      if (res.error) {
+        setActionErr(res.error)
+      } else {
+        setDbActionMsg(`Rollback completed for ${restoreTarget.db.name} (${restoreTarget.db.db_name}).`)
+      }
+      await loadDetail(detail.project.id)
+      onRefresh()
+    } catch (err: any) {
+      setActionErr(err?.message || 'Failed to restore snapshot')
+    } finally {
+      setRestoreTarget(null)
+    }
+  }
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!detail) return
@@ -387,6 +519,12 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
     }
     if (chkId === 'synthetic_uptime') {
       return { label: 'Auto-Detect APIs', onClick: handleDiscoverAPIs }
+    }
+    if (chkId === 'db_backup') {
+      if (!detail?.databases || detail.databases.length === 0) {
+        return { label: 'Auto-Detect Databases', onClick: handleDiscoverDatabases }
+      }
+      return { label: 'Backup Database', onClick: () => scrollToElement('project-databases') }
     }
     if (chkId === 'deploy_hygiene') {
       return { label: 'Open Secrets Vault', onClick: () => setTab('secrets') }
@@ -572,14 +710,24 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {detail.project.project_type !== 'static' && (
-                    <button
-                      onClick={handleAutoLinkDocker}
-                      disabled={linkingDocker}
-                      className="inline-flex items-center gap-2 rounded-[14px] border border-hairline bg-surface-outer px-4 py-2.5 text-xs font-semibold text-ink-primary transition hover:bg-surface-tile disabled:opacity-50"
-                    >
-                      <Link2 className={`h-3.5 w-3.5 text-vermilion ${linkingDocker ? 'animate-spin' : ''}`} />
-                      {linkingDocker ? 'Linking...' : 'Auto-Link Docker'}
-                    </button>
+                    <>
+                      <button
+                        onClick={handleAutoLinkDocker}
+                        disabled={linkingDocker}
+                        className="inline-flex items-center gap-2 rounded-[14px] border border-hairline bg-surface-outer px-4 py-2.5 text-xs font-semibold text-ink-primary transition hover:bg-surface-tile disabled:opacity-50"
+                      >
+                        <Link2 className={`h-3.5 w-3.5 text-vermilion ${linkingDocker ? 'animate-spin' : ''}`} />
+                        {linkingDocker ? 'Linking...' : 'Auto-Link Docker'}
+                      </button>
+                      <button
+                        onClick={handleDiscoverDatabases}
+                        disabled={discoveringDB}
+                        className="inline-flex items-center gap-2 rounded-[14px] border border-hairline bg-surface-outer px-4 py-2.5 text-xs font-semibold text-ink-primary transition hover:bg-surface-tile disabled:opacity-50"
+                      >
+                        <Database className={`h-3.5 w-3.5 text-vermilion ${discoveringDB ? 'animate-spin' : ''}`} />
+                        {discoveringDB ? 'Scanning DBs...' : 'Auto-Detect DBs'}
+                      </button>
+                    </>
                   )}
                   <button
                     onClick={handleDiscoverAPIs}
@@ -608,6 +756,11 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
               {dockerLinkMsg && (
                 <div className="rounded-[14px] bg-emerald/15 px-4 py-2.5 text-xs font-medium text-[#1b7a46]">
                   {dockerLinkMsg}
+                </div>
+              )}
+              {dbActionMsg && (
+                <div className="rounded-[14px] bg-emerald/15 px-4 py-2.5 text-xs font-medium text-[#1b7a46]">
+                  {dbActionMsg}
                 </div>
               )}
 
@@ -889,6 +1042,142 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                   </div>
                 </div>
               </div>
+              )}
+
+              {/* Linked Databases, Live Health, Backup & Rollback */}
+              {(detail.project.project_type !== 'static' || (detail.databases && detail.databases.length > 0)) && (
+                <div
+                  id="project-databases"
+                  className="min-w-0 rounded-[24px] border border-hairline bg-canvas p-4 sm:p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold">
+                        Linked Databases, Health & Backups ({detail.databases?.length || 0})
+                      </h3>
+                      <p className="text-xs text-ink-secondary">
+                        Inspect live database connections, run encrypted backups, and roll back snapshots from this project.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDiscoverDatabases}
+                      disabled={discoveringDB}
+                      className="inline-flex items-center gap-1.5 rounded-[12px] border border-hairline bg-surface-outer px-3 py-1.5 text-xs font-medium text-ink-primary hover:bg-surface-tile disabled:opacity-50"
+                    >
+                      <Database className={`h-3.5 w-3.5 text-vermilion ${discoveringDB ? 'animate-spin' : ''}`} />
+                      {discoveringDB ? 'Scanning...' : 'Auto-Detect DBs'}
+                    </button>
+                  </div>
+
+                  <div className="mt-3 space-y-3">
+                    {!detail.databases || detail.databases.length === 0 ? (
+                      <p className="text-xs text-ink-secondary">
+                        No databases linked yet. Click <span className="font-semibold">Auto-Detect DBs</span> to scan running Postgres, MySQL, MariaDB, Redis, or MongoDB containers on your VPS.
+                      </p>
+                    ) : (
+                      detail.databases.map((db) => {
+                        const snapshots = dbBackups[db.id] || []
+                        const isExpanded = expandedDBId === db.id
+                        return (
+                          <div key={db.id} className="rounded-[18px] border border-hairline bg-surface-outer p-3.5 text-xs sm:p-4">
+                            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Database className="h-4 w-4 shrink-0 text-vermilion" />
+                                  <span className="truncate text-sm font-semibold text-ink-primary">{db.name}</span>
+                                  <span className="rounded-full bg-canvas px-2 py-0.5 font-mono text-[11px] font-medium text-ink-secondary">
+                                    {db.engine}
+                                  </span>
+                                  <StatusBadge status={db.status} />
+                                </div>
+                                <div className="mt-1 truncate font-mono text-[11px] text-ink-secondary">
+                                  {db.host} · db: {db.db_name} · node: {db.node_name || db.node_id}
+                                </div>
+                                <div className="mt-2 flex flex-wrap items-center gap-3 font-mono text-[11px] text-ink-primary">
+                                  <span>
+                                    Conns: {db.active_conns}/{db.max_conns}
+                                  </span>
+                                  <span>Size: {formatBytes(db.size_bytes)}</span>
+                                  <span>Cache Hit: {db.cache_hit_ratio.toFixed(1)}%</span>
+                                  <span className="text-ink-micro">Backup: {timeAgo(db.last_backup_at)}</span>
+                                </div>
+                              </div>
+
+                              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCheckDBHealth(db)}
+                                  disabled={checkingDBId === db.id}
+                                  className="inline-flex items-center gap-1.5 rounded-[12px] border border-hairline bg-canvas px-3 py-1.5 font-semibold text-ink-primary hover:bg-surface-tile disabled:opacity-50"
+                                >
+                                  <Activity className={`h-3.5 w-3.5 text-emerald ${checkingDBId === db.id ? 'animate-spin' : ''}`} />
+                                  {checkingDBId === db.id ? 'Checking...' : 'Check Health'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleBackupDB(db)}
+                                  disabled={backingUpDBId === db.id}
+                                  className="inline-flex items-center gap-1.5 rounded-[12px] bg-vermilion px-3 py-1.5 font-semibold text-white hover:brightness-110 disabled:opacity-50"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                  {backingUpDBId === db.id ? 'Backing up...' : 'Backup Now'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleDBBackups(db.id)}
+                                  className="inline-flex items-center gap-1.5 rounded-[12px] border border-hairline bg-canvas px-3 py-1.5 font-medium text-ink-primary hover:bg-surface-tile"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                  {isExpanded ? 'Hide Snapshots' : 'Snapshots / Rollback'}
+                                </button>
+                              </div>
+                            </div>
+
+                            {isExpanded && (
+                              <div className="mt-3 space-y-2 border-t border-hairline pt-3">
+                                {snapshots.length === 0 ? (
+                                  <p className="text-ink-secondary">
+                                    No snapshots recorded yet. Click <span className="font-semibold">Backup Now</span> to create an encrypted snapshot.
+                                  </p>
+                                ) : (
+                                  snapshots.map((b) => (
+                                    <div
+                                      key={b.id}
+                                      className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] bg-canvas px-3 py-2"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-2">
+                                          <StatusBadge status={b.status} />
+                                          <span className="truncate font-mono font-medium text-ink-primary">
+                                            {b.file_path || b.id}
+                                          </span>
+                                        </div>
+                                        <div className="mt-0.5 truncate font-mono text-[11px] text-ink-micro">
+                                          {formatBytes(b.size_bytes)} · SHA-256: {b.checksum_sha256 ? b.checksum_sha256.slice(0, 16) + '...' : 'pending'} · {timeAgo(b.created_at)}
+                                          {b.error_msg ? ` · ${b.error_msg}` : ''}
+                                        </div>
+                                      </div>
+                                      {b.status === 'completed' && b.file_path && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setRestoreTarget({ db, backup: b })}
+                                          className="inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-vermilion/30 bg-vermilion/10 px-3 py-1 font-semibold text-vermilion hover:bg-vermilion hover:text-white"
+                                        >
+                                          <RotateCcw className="h-3 w-3" /> Rollback
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+                </div>
               )}
 
               {/* Editable project settings + delete */}
@@ -1304,6 +1593,16 @@ app.use(createNodosMiddleware({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={!!restoreTarget}
+        title="Rollback Database Snapshot"
+        description={`This restores database "${restoreTarget?.db.db_name}" on ${restoreTarget?.db.name} using snapshot ${restoreTarget?.backup.file_path}.`}
+        confirmWord={restoreTarget?.db.db_name}
+        confirmLabel="Confirm Rollback"
+        onCancel={() => setRestoreTarget(null)}
+        onConfirm={handleRestoreDB}
+      />
     </div>
   )
 }
