@@ -696,4 +696,23 @@ func TestProjectHealthAuditAndSettings(t *testing.T) {
 	if getRes.Audit == nil || getRes.Audit.Score != rep2.Score || getRes.Project.AppURL != mockApp.URL {
 		t.Fatalf("expected persisted audit score %d and app_url %s, got %+v", rep2.Score, mockApp.URL, getRes)
 	}
+
+	// Switch project to static type: VPS/container/DB checks must be replaced by static/edge checks
+	staticPatch := doReq(t, handler, http.MethodPatch, "/api/v1/projects/"+createRes.Project.ID, tok, nil, map[string]any{
+		"project_type": "static",
+	})
+	if staticPatch.Code != http.StatusOK {
+		t.Fatalf("patch static failed: %d", staticPatch.Code)
+	}
+	audit3RR := doReq(t, handler, http.MethodPost, "/api/v1/projects/"+createRes.Project.ID+"/audit", tok, nil, nil)
+	if audit3RR.Code != http.StatusOK {
+		t.Fatalf("audit 3 failed: %d", audit3RR.Code)
+	}
+	var rep3 ProjectAuditReport
+	_ = json.Unmarshal(audit3RR.Body.Bytes(), &rep3)
+	for _, c := range rep3.Checks {
+		if c.ID == "vps_health" || c.ID == "container_health" || c.ID == "db_backup" {
+			t.Fatalf("static project audit should not include VPS check %q", c.ID)
+		}
+	}
 }

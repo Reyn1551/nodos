@@ -107,6 +107,7 @@ export interface Project {
   branch: string
   active_commit: string
   environment: string
+  project_type?: 'vps' | 'static' | string
   node_ids: string[]
   containers: string[]
   systemd_units: string[]

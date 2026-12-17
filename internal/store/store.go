@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS projects (
 	branch TEXT NOT NULL DEFAULT 'main',
 	active_commit TEXT NOT NULL DEFAULT '',
 	environment TEXT NOT NULL DEFAULT 'production',
+	project_type TEXT NOT NULL DEFAULT 'vps',
 	node_ids_json TEXT NOT NULL DEFAULT '[]',
 	containers_json TEXT NOT NULL DEFAULT '[]',
 	systemd_units_json TEXT NOT NULL DEFAULT '[]',
@@ -352,6 +353,7 @@ func (s *Store) ensureProjectAuditColumns() error {
 		sql string
 	}{
 		{"app_url", `ALTER TABLE projects ADD COLUMN app_url TEXT NOT NULL DEFAULT ''`},
+		{"project_type", `ALTER TABLE projects ADD COLUMN project_type TEXT NOT NULL DEFAULT 'vps'`},
 		{"health_score", `ALTER TABLE projects ADD COLUMN health_score INTEGER NOT NULL DEFAULT 0`},
 		{"last_audit_json", `ALTER TABLE projects ADD COLUMN last_audit_json TEXT NOT NULL DEFAULT ''`},
 		{"last_audit_at", `ALTER TABLE projects ADD COLUMN last_audit_at DATETIME`},

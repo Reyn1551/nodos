@@ -264,261 +264,359 @@ func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 5. Linked VPS Node Health
-	if len(p.NodeIDs) == 0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "vps_health",
-			Category: "Reliability",
-			Title:    "Linked VPS Node Health",
-			Status:   "warn",
-			Detail:   "Project is not linked to any VPS node yet.",
-			Fix:      "Assign your target VPS node in Project Settings to correlate host CPU, RAM, and disk pressure with this app.",
-		})
-	} else {
-		offlineCount := 0
-		highPressure := []string{}
-		for _, nid := range p.NodeIDs {
-			node, nerr := s.store.GetNode(ctx, nid)
-			if nerr != nil || !strings.EqualFold(node.Status, "online") {
-				offlineCount++
-				continue
+	if p.ProjectType == "static" {
+		// 5 (Static). CDN / Edge Caching & Compression Headers
+		if liveResp == nil {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "edge_cache",
+				Category: "Maintenance",
+				Title:    "Edge CDN & Cache Headers",
+				Status:   "warn",
+				Detail:   "Unable to verify cache or CDN headers while App URL is unreachable.",
+				Fix:      "Ensure Live App URL resolves and responds before re-running the audit.",
+			})
+		} else {
+			cc := liveResp.Header.Get("Cache-Control")
+			cfCache := liveResp.Header.Get("CF-Cache-Status")
+			cfRay := liveResp.Header.Get("CF-Ray")
+			if cc != "" || cfCache != "" || cfRay != "" {
+				checks = append(checks, ProjectAuditCheck{
+					ID:       "edge_cache",
+					Category: "Maintenance",
+					Title:    "Edge CDN & Cache Headers",
+					Status:   "pass",
+					Detail:   fmt.Sprintf("Edge headers active (Cache-Control: %s, CF-Cache: %s).", nonEmptyOr(cc, "default"), nonEmptyOr(cfCache, nonEmptyOr(cfRay, "direct"))),
+				})
+			} else {
+				checks = append(checks, ProjectAuditCheck{
+					ID:       "edge_cache",
+					Category: "Maintenance",
+					Title:    "Edge CDN & Cache Headers",
+					Status:   "warn",
+					Detail:   "No Cache-Control or Cloudflare edge cache headers detected.",
+					Fix:      "Add cache rules in public/_headers or Cloudflare Cache Rules for static assets.",
+				})
 			}
-			if node.LatestMetrics != nil {
-				if node.LatestMetrics.CPUPct >= 90 {
-					highPressure = append(highPressure, fmt.Sprintf("%s CPU %.0f%%", node.Name, node.LatestMetrics.CPUPct))
-				}
-				if node.LatestMetrics.DiskUsedPct >= 85 {
-					highPressure = append(highPressure, fmt.Sprintf("%s Disk %.0f%%", node.Name, node.LatestMetrics.DiskUsedPct))
+		}
+
+		// 6 (Static). 24/7 Synthetic Uptime Monitor Linkage
+		endpoints, _ := s.store.ListAPIEndpoints(ctx)
+		var epTotal, epHealthy, epDown int
+		for _, ep := range endpoints {
+			if ep.ProjectID == p.ID {
+				epTotal++
+				if ep.Status == "healthy" {
+					epHealthy++
+				} else if ep.Status == "down" {
+					epDown++
 				}
 			}
 		}
-		if offlineCount > 0 {
+		if epDown > 0 {
 			checks = append(checks, ProjectAuditCheck{
-				ID:       "vps_health",
+				ID:       "synthetic_uptime",
 				Category: "Reliability",
-				Title:    "Linked VPS Node Health",
+				Title:    "24/7 Synthetic Uptime Monitor",
 				Status:   "fail",
-				Detail:   fmt.Sprintf("%d linked VPS node(s) are offline or missing.", offlineCount),
-				Fix:      "Inspect nodos-agent status on the target VPS and ensure outbound network connectivity.",
+				Detail:   fmt.Sprintf("%d linked uptime monitor(s) currently reporting DOWN.", epDown),
+				Fix:      "Open the APIs tab to inspect failing HTTP status codes and recent outage details.",
 			})
-		} else if len(highPressure) > 0 {
+		} else if epTotal > 0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "synthetic_uptime",
+				Category: "Reliability",
+				Title:    "24/7 Synthetic Uptime Monitor",
+				Status:   "pass",
+				Detail:   fmt.Sprintf("%d uptime monitor(s) active (%d healthy).", epTotal, epHealthy),
+			})
+		} else {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "synthetic_uptime",
+				Category: "Reliability",
+				Title:    "24/7 Synthetic Uptime Monitor",
+				Status:   "warn",
+				Detail:   "No continuous uptime monitor configured for this static site yet.",
+				Fix:      "Add your App URL in the APIs tab (linked to this project) so Nodos checks uptime and latency 24/7.",
+			})
+		}
+
+		// 7 (Static). Git Repository Linkage
+		if strings.TrimSpace(p.RepoURL) == "" {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "source_hygiene",
+				Category: "Maintenance",
+				Title:    "Source Repository Tracking",
+				Status:   "warn",
+				Detail:   "Git repository URL is not recorded for this project.",
+				Fix:      "Add your Git repository URL in Project Settings for release traceability.",
+			})
+		} else {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "source_hygiene",
+				Category: "Maintenance",
+				Title:    "Source Repository Tracking",
+				Status:   "pass",
+				Detail:   "Git repository tracked: " + p.RepoURL,
+			})
+		}
+	} else {
+
+		// 5. Linked VPS Node Health
+		if len(p.NodeIDs) == 0 {
 			checks = append(checks, ProjectAuditCheck{
 				ID:       "vps_health",
 				Category: "Reliability",
 				Title:    "Linked VPS Node Health",
 				Status:   "warn",
-				Detail:   "High resource pressure on linked VPS: " + strings.Join(highPressure, ", "),
-				Fix:      "Free disk space or inspect high-CPU processes/containers before the host degrades.",
+				Detail:   "Project is not linked to any VPS node yet.",
+				Fix:      "Assign your target VPS node in Project Settings to correlate host CPU, RAM, and disk pressure with this app.",
+			})
+		} else {
+			offlineCount := 0
+			highPressure := []string{}
+			for _, nid := range p.NodeIDs {
+				node, nerr := s.store.GetNode(ctx, nid)
+				if nerr != nil || !strings.EqualFold(node.Status, "online") {
+					offlineCount++
+					continue
+				}
+				if node.LatestMetrics != nil {
+					if node.LatestMetrics.CPUPct >= 90 {
+						highPressure = append(highPressure, fmt.Sprintf("%s CPU %.0f%%", node.Name, node.LatestMetrics.CPUPct))
+					}
+					if node.LatestMetrics.DiskUsedPct >= 85 {
+						highPressure = append(highPressure, fmt.Sprintf("%s Disk %.0f%%", node.Name, node.LatestMetrics.DiskUsedPct))
+					}
+				}
+			}
+			if offlineCount > 0 {
+				checks = append(checks, ProjectAuditCheck{
+					ID:       "vps_health",
+					Category: "Reliability",
+					Title:    "Linked VPS Node Health",
+					Status:   "fail",
+					Detail:   fmt.Sprintf("%d linked VPS node(s) are offline or missing.", offlineCount),
+					Fix:      "Inspect nodos-agent status on the target VPS and ensure outbound network connectivity.",
+				})
+			} else if len(highPressure) > 0 {
+				checks = append(checks, ProjectAuditCheck{
+					ID:       "vps_health",
+					Category: "Reliability",
+					Title:    "Linked VPS Node Health",
+					Status:   "warn",
+					Detail:   "High resource pressure on linked VPS: " + strings.Join(highPressure, ", "),
+					Fix:      "Free disk space or inspect high-CPU processes/containers before the host degrades.",
+				})
+			} else {
+				checks = append(checks, ProjectAuditCheck{
+					ID:       "vps_health",
+					Category: "Reliability",
+					Title:    "Linked VPS Node Health",
+					Status:   "pass",
+					Detail:   fmt.Sprintf("%d linked VPS node(s) online within normal CPU/disk thresholds.", len(p.NodeIDs)),
+				})
+			}
+		}
+
+		// 6 & 7. Container Runtime Health & Memory Limits
+		allContainers, _ := s.store.ListContainers(ctx, "")
+		linkedCtrs := make([]string, 0)
+		unhealthyCtrs := make([]string, 0)
+		restartingCtrs := make([]string, 0)
+		unboundedMemCtrs := make([]string, 0)
+		for _, c := range allContainers {
+			matched := c.ProjectID == p.ID
+			if !matched {
+				for _, name := range p.Containers {
+					if strings.EqualFold(strings.TrimPrefix(name, "/"), strings.TrimPrefix(c.Name, "/")) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+			linkedCtrs = append(linkedCtrs, c.Name)
+			if !strings.EqualFold(c.State, "running") {
+				unhealthyCtrs = append(unhealthyCtrs, fmt.Sprintf("%s (%s)", c.Name, c.State))
+			} else if c.MemLimitMB <= 0 {
+				unboundedMemCtrs = append(unboundedMemCtrs, c.Name)
+			}
+			if c.Restarts >= 3 {
+				restartingCtrs = append(restartingCtrs, fmt.Sprintf("%s (%d restarts)", c.Name, c.Restarts))
+			}
+		}
+
+		if len(linkedCtrs) == 0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "container_health",
+				Category: "Reliability",
+				Title:    "Container Runtime & Crash Loops",
+				Status:   "warn",
+				Detail:   "No active Docker containers are mapped to this project yet.",
+				Fix:      "Map container names in Project Settings (or label containers with nodos.project) to detect crashes and restarts.",
+			})
+		} else if len(unhealthyCtrs) > 0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "container_health",
+				Category: "Reliability",
+				Title:    "Container Runtime & Crash Loops",
+				Status:   "fail",
+				Detail:   "Stopped or unhealthy container(s): " + strings.Join(unhealthyCtrs, ", "),
+				Fix:      "Open the Docker page or run `docker logs` to diagnose startup crashes and restart the failed service.",
+			})
+		} else if len(restartingCtrs) > 0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "container_health",
+				Category: "Reliability",
+				Title:    "Container Runtime & Crash Loops",
+				Status:   "warn",
+				Detail:   "Containers with repeated restarts: " + strings.Join(restartingCtrs, ", "),
+				Fix:      "Review container exit codes and OOM events (`dmesg | grep -i oom` or container logs) to stop crash loops.",
 			})
 		} else {
 			checks = append(checks, ProjectAuditCheck{
-				ID:       "vps_health",
+				ID:       "container_health",
 				Category: "Reliability",
-				Title:    "Linked VPS Node Health",
+				Title:    "Container Runtime & Crash Loops",
 				Status:   "pass",
-				Detail:   fmt.Sprintf("%d linked VPS node(s) online within normal CPU/disk thresholds.", len(p.NodeIDs)),
+				Detail:   fmt.Sprintf("All %d linked container(s) are running cleanly.", len(linkedCtrs)),
 			})
 		}
-	}
 
-	// 6 & 7. Container Runtime Health & Memory Limits
-	allContainers, _ := s.store.ListContainers(ctx, "")
-	linkedCtrs := make([]string, 0)
-	unhealthyCtrs := make([]string, 0)
-	restartingCtrs := make([]string, 0)
-	unboundedMemCtrs := make([]string, 0)
-	for _, c := range allContainers {
-		matched := c.ProjectID == p.ID
-		if !matched {
-			for _, name := range p.Containers {
-				if strings.EqualFold(strings.TrimPrefix(name, "/"), strings.TrimPrefix(c.Name, "/")) {
-					matched = true
-					break
-				}
+		if len(linkedCtrs) > 0 && len(unboundedMemCtrs) > 0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "container_mem_limit",
+				Category: "Reliability",
+				Title:    "Container Memory Guards",
+				Status:   "warn",
+				Detail:   "Containers running without a memory limit cap: " + strings.Join(unboundedMemCtrs, ", "),
+				Fix:      "Set `mem_limit` or `deploy.resources.limits.memory` in docker-compose.yml so a memory leak cannot freeze the whole VPS.",
+			})
+		} else if len(linkedCtrs) > 0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "container_mem_limit",
+				Category: "Reliability",
+				Title:    "Container Memory Guards",
+				Status:   "pass",
+				Detail:   "Running containers have explicit memory bounds configured.",
+			})
+		}
+
+		// 8. Database Backup Hygiene
+		allDBs, _ := s.store.ListDatabases(ctx)
+		var projectDBs int
+		var staleBackups []string
+		now := time.Now().UTC()
+		for _, db := range allDBs {
+			if db.ProjectID != p.ID {
+				continue
+			}
+			projectDBs++
+			if db.LastBackupAt == nil || now.Sub(*db.LastBackupAt) > 7*24*time.Hour {
+				staleBackups = append(staleBackups, db.Name)
 			}
 		}
-		if !matched {
-			continue
+		if projectDBs == 0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "db_backup",
+				Category: "Maintenance",
+				Title:    "Database Backup Hygiene",
+				Status:   "warn",
+				Detail:   "No database is linked to this project in Nodos Databases.",
+				Fix:      "If your app stores state in Postgres/MySQL/SQLite, register it under Databases with project linkage to track automated backups.",
+			})
+		} else if len(staleBackups) > 0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "db_backup",
+				Category: "Maintenance",
+				Title:    "Database Backup Hygiene",
+				Status:   "fail",
+				Detail:   "Database(s) missing a verified backup in the last 7 days: " + strings.Join(staleBackups, ", "),
+				Fix:      "Open the Databases tab and trigger a backup snapshot or verify the backup cron schedule before making code changes.",
+			})
+		} else {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "db_backup",
+				Category: "Maintenance",
+				Title:    "Database Backup Hygiene",
+				Status:   "pass",
+				Detail:   fmt.Sprintf("All %d linked database(s) have a recent backup within 7 days.", projectDBs),
+			})
 		}
-		linkedCtrs = append(linkedCtrs, c.Name)
-		if !strings.EqualFold(c.State, "running") {
-			unhealthyCtrs = append(unhealthyCtrs, fmt.Sprintf("%s (%s)", c.Name, c.State))
-		} else if c.MemLimitMB <= 0 {
-			unboundedMemCtrs = append(unboundedMemCtrs, c.Name)
+
+		// 9. Runtime Errors & API 5xx Rate
+		apiMetrics, _ := s.store.ListAPIMetrics(ctx, p.ID)
+		errGroups, _ := s.store.ListErrorGroups(ctx, p.ID)
+		var totalReqs, total5xx int64
+		for _, m := range apiMetrics {
+			totalReqs += m.TotalCount
+			total5xx += m.Err5xx
 		}
-		if c.Restarts >= 3 {
-			restartingCtrs = append(restartingCtrs, fmt.Sprintf("%s (%d restarts)", c.Name, c.Restarts))
+		errRate := 0.0
+		if totalReqs > 0 {
+			errRate = (float64(total5xx) / float64(totalReqs)) * 100
 		}
-	}
-
-	if len(linkedCtrs) == 0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "container_health",
-			Category: "Reliability",
-			Title:    "Container Runtime & Crash Loops",
-			Status:   "warn",
-			Detail:   "No active Docker containers are mapped to this project yet.",
-			Fix:      "Map container names in Project Settings (or label containers with nodos.project) to detect crashes and restarts.",
-		})
-	} else if len(unhealthyCtrs) > 0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "container_health",
-			Category: "Reliability",
-			Title:    "Container Runtime & Crash Loops",
-			Status:   "fail",
-			Detail:   "Stopped or unhealthy container(s): " + strings.Join(unhealthyCtrs, ", "),
-			Fix:      "Open the Docker page or run `docker logs` to diagnose startup crashes and restart the failed service.",
-		})
-	} else if len(restartingCtrs) > 0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "container_health",
-			Category: "Reliability",
-			Title:    "Container Runtime & Crash Loops",
-			Status:   "warn",
-			Detail:   "Containers with repeated restarts: " + strings.Join(restartingCtrs, ", "),
-			Fix:      "Review container exit codes and OOM events (`dmesg | grep -i oom` or container logs) to stop crash loops.",
-		})
-	} else {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "container_health",
-			Category: "Reliability",
-			Title:    "Container Runtime & Crash Loops",
-			Status:   "pass",
-			Detail:   fmt.Sprintf("All %d linked container(s) are running cleanly.", len(linkedCtrs)),
-		})
-	}
-
-	if len(linkedCtrs) > 0 && len(unboundedMemCtrs) > 0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "container_mem_limit",
-			Category: "Reliability",
-			Title:    "Container Memory Guards",
-			Status:   "warn",
-			Detail:   "Containers running without a memory limit cap: " + strings.Join(unboundedMemCtrs, ", "),
-			Fix:      "Set `mem_limit` or `deploy.resources.limits.memory` in docker-compose.yml so a memory leak cannot freeze the whole VPS.",
-		})
-	} else if len(linkedCtrs) > 0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "container_mem_limit",
-			Category: "Reliability",
-			Title:    "Container Memory Guards",
-			Status:   "pass",
-			Detail:   "Running containers have explicit memory bounds configured.",
-		})
-	}
-
-	// 8. Database Backup Hygiene
-	allDBs, _ := s.store.ListDatabases(ctx)
-	var projectDBs int
-	var staleBackups []string
-	now := time.Now().UTC()
-	for _, db := range allDBs {
-		if db.ProjectID != p.ID {
-			continue
+		if len(errGroups) > 0 && errRate > 5.0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "runtime_errors",
+				Category: "Reliability",
+				Title:    "Runtime Errors & API 5xx Rate",
+				Status:   "fail",
+				Detail:   fmt.Sprintf("%d grouped runtime error(s) and %.1f%% 5xx rate across %d requests.", len(errGroups), errRate, totalReqs),
+				Fix:      "Inspect stack traces in the APIs/Errors view or attach the Nodos SDK middleware if not yet integrated.",
+			})
+		} else if len(errGroups) > 0 || errRate >= 1.0 {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "runtime_errors",
+				Category: "Reliability",
+				Title:    "Runtime Errors & API 5xx Rate",
+				Status:   "warn",
+				Detail:   fmt.Sprintf("%d recorded error group(s), %.1f%% API 5xx rate.", len(errGroups), errRate),
+				Fix:      "Review recent error groups and add defensive validation or error handling on failing routes.",
+			})
+		} else {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "runtime_errors",
+				Category: "Reliability",
+				Title:    "Runtime Errors & API 5xx Rate",
+				Status:   "pass",
+				Detail:   "Zero unhandled runtime error groups and nominal 5xx error rate.",
+			})
 		}
-		projectDBs++
-		if db.LastBackupAt == nil || now.Sub(*db.LastBackupAt) > 7*24*time.Hour {
-			staleBackups = append(staleBackups, db.Name)
+
+		// 10. Secrets Vault, Git Repo & Deployment Hygiene
+		secrets, _ := s.store.ListSecrets(ctx, s.vault, p.ID, false)
+		deps, _ := s.store.ListDeployments(ctx, p.ID)
+		lastDeployFailed := len(deps) > 0 && strings.EqualFold(deps[0].Status, "failed")
+		if lastDeployFailed {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "deploy_hygiene",
+				Category: "Maintenance",
+				Title:    "Secrets Vault & Release Hygiene",
+				Status:   "fail",
+				Detail:   fmt.Sprintf("Latest deployment (%s) ended with status failed.", deps[0].CommitSHA),
+				Fix:      "Review the latest Deploy Output log or roll back to the previous working commit.",
+			})
+		} else if len(secrets) == 0 || strings.TrimSpace(p.RepoURL) == "" {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "deploy_hygiene",
+				Category: "Maintenance",
+				Title:    "Secrets Vault & Release Hygiene",
+				Status:   "warn",
+				Detail:   fmt.Sprintf("%d encrypted secret(s) stored in vault; Git repository: %s.", len(secrets), nonEmptyOr(p.RepoURL, "unset")),
+				Fix:      "Store production API keys/DB credentials in the encrypted Secrets Vault instead of hardcoding them in code, and link your Git repository.",
+			})
+		} else {
+			checks = append(checks, ProjectAuditCheck{
+				ID:       "deploy_hygiene",
+				Category: "Maintenance",
+				Title:    "Secrets Vault & Release Hygiene",
+				Status:   "pass",
+				Detail:   fmt.Sprintf("%d encrypted secret(s) tracked, Git repo linked, and release history healthy.", len(secrets)),
+			})
 		}
-	}
-	if projectDBs == 0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "db_backup",
-			Category: "Maintenance",
-			Title:    "Database Backup Hygiene",
-			Status:   "warn",
-			Detail:   "No database is linked to this project in Nodos Databases.",
-			Fix:      "If your app stores state in Postgres/MySQL/SQLite, register it under Databases with project linkage to track automated backups.",
-		})
-	} else if len(staleBackups) > 0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "db_backup",
-			Category: "Maintenance",
-			Title:    "Database Backup Hygiene",
-			Status:   "fail",
-			Detail:   "Database(s) missing a verified backup in the last 7 days: " + strings.Join(staleBackups, ", "),
-			Fix:      "Open the Databases tab and trigger a backup snapshot or verify the backup cron schedule before making code changes.",
-		})
-	} else {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "db_backup",
-			Category: "Maintenance",
-			Title:    "Database Backup Hygiene",
-			Status:   "pass",
-			Detail:   fmt.Sprintf("All %d linked database(s) have a recent backup within 7 days.", projectDBs),
-		})
-	}
-
-	// 9. Runtime Errors & API 5xx Rate
-	apiMetrics, _ := s.store.ListAPIMetrics(ctx, p.ID)
-	errGroups, _ := s.store.ListErrorGroups(ctx, p.ID)
-	var totalReqs, total5xx int64
-	for _, m := range apiMetrics {
-		totalReqs += m.TotalCount
-		total5xx += m.Err5xx
-	}
-	errRate := 0.0
-	if totalReqs > 0 {
-		errRate = (float64(total5xx) / float64(totalReqs)) * 100
-	}
-	if len(errGroups) > 0 && errRate > 5.0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "runtime_errors",
-			Category: "Reliability",
-			Title:    "Runtime Errors & API 5xx Rate",
-			Status:   "fail",
-			Detail:   fmt.Sprintf("%d grouped runtime error(s) and %.1f%% 5xx rate across %d requests.", len(errGroups), errRate, totalReqs),
-			Fix:      "Inspect stack traces in the APIs/Errors view or attach the Nodos SDK middleware if not yet integrated.",
-		})
-	} else if len(errGroups) > 0 || errRate >= 1.0 {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "runtime_errors",
-			Category: "Reliability",
-			Title:    "Runtime Errors & API 5xx Rate",
-			Status:   "warn",
-			Detail:   fmt.Sprintf("%d recorded error group(s), %.1f%% API 5xx rate.", len(errGroups), errRate),
-			Fix:      "Review recent error groups and add defensive validation or error handling on failing routes.",
-		})
-	} else {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "runtime_errors",
-			Category: "Reliability",
-			Title:    "Runtime Errors & API 5xx Rate",
-			Status:   "pass",
-			Detail:   "Zero unhandled runtime error groups and nominal 5xx error rate.",
-		})
-	}
-
-	// 10. Secrets Vault, Git Repo & Deployment Hygiene
-	secrets, _ := s.store.ListSecrets(ctx, s.vault, p.ID, false)
-	deps, _ := s.store.ListDeployments(ctx, p.ID)
-	lastDeployFailed := len(deps) > 0 && strings.EqualFold(deps[0].Status, "failed")
-	if lastDeployFailed {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "deploy_hygiene",
-			Category: "Maintenance",
-			Title:    "Secrets Vault & Release Hygiene",
-			Status:   "fail",
-			Detail:   fmt.Sprintf("Latest deployment (%s) ended with status failed.", deps[0].CommitSHA),
-			Fix:      "Review the latest Deploy Output log or roll back to the previous working commit.",
-		})
-	} else if len(secrets) == 0 || strings.TrimSpace(p.RepoURL) == "" {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "deploy_hygiene",
-			Category: "Maintenance",
-			Title:    "Secrets Vault & Release Hygiene",
-			Status:   "warn",
-			Detail:   fmt.Sprintf("%d encrypted secret(s) stored in vault; Git repository: %s.", len(secrets), nonEmptyOr(p.RepoURL, "unset")),
-			Fix:      "Store production API keys/DB credentials in the encrypted Secrets Vault instead of hardcoding them in code, and link your Git repository.",
-		})
-	} else {
-		checks = append(checks, ProjectAuditCheck{
-			ID:       "deploy_hygiene",
-			Category: "Maintenance",
-			Title:    "Secrets Vault & Release Hygiene",
-			Status:   "pass",
-			Detail:   fmt.Sprintf("%d encrypted secret(s) tracked, Git repo linked, and release history healthy.", len(secrets)),
-		})
 	}
 
 	score := 100
@@ -560,6 +658,7 @@ func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if raw, merr := json.Marshal(report); merr == nil {
 		_ = s.store.SaveProjectAudit(ctx, p.ID, report.Score, string(raw))
+		_ = s.store.EvaluateCompliance(ctx)
 	}
 	s.audit(r, "project.audit", "project", p.ID, fmt.Sprintf("Audit score=%d grade=%s pass=%d warn=%d fail=%d", score, grade, summary.Pass, summary.Warn, summary.Fail))
 	writeJSON(w, http.StatusOK, report)

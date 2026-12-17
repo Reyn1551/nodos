@@ -244,6 +244,7 @@ type CreateProjectInput struct {
 	RepoURL      string
 	Branch       string
 	Environment  string
+	ProjectType  string
 	NodeIDs      []string
 	Containers   []string
 	SystemdUnits []string
@@ -268,6 +269,7 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (*Proj
 	if in.Owner == "" {
 		in.Owner = "owner"
 	}
+	projectType := normalizeProjectType(in.ProjectType)
 	rawKey, err := crypto.GenerateToken("ndk_live_", 20)
 	if err != nil {
 		return nil, "", err
@@ -296,9 +298,9 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (*Proj
 	}
 
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO projects (id, slug, name, owner, repo_url, branch, active_commit, environment, node_ids_json, containers_json, systemd_units_json, compose_path, app_url, manifest_json, ingest_key_hash, ingest_key_prefix, compliance_status, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Stale', ?)`,
-		id, slug, in.Name, in.Owner, in.RepoURL, in.Branch, "init", in.Environment,
+		`INSERT INTO projects (id, slug, name, owner, repo_url, branch, active_commit, environment, project_type, node_ids_json, containers_json, systemd_units_json, compose_path, app_url, manifest_json, ingest_key_hash, ingest_key_prefix, compliance_status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Stale', ?)`,
+		id, slug, in.Name, in.Owner, in.RepoURL, in.Branch, "init", in.Environment, projectType,
 		mustJSON(in.NodeIDs), mustJSON(in.Containers), mustJSON(in.SystemdUnits), in.ComposePath, in.AppURL,
 		mustJSON(manifest), crypto.HashToken(rawKey), prefix, now,
 	)
@@ -314,12 +316,13 @@ func (s *Store) GetProject(ctx context.Context, id string) (*Project, error) {
 	var nodeJSON, contJSON, sysJSON, manJSON string
 	var lastHB, lastAudit sql.NullTime
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, slug, name, owner, repo_url, branch, active_commit, environment, node_ids_json, containers_json, systemd_units_json, compose_path, app_url, health_score, last_audit_json, last_audit_at, manifest_json, ingest_key_prefix, compliance_status, last_heartbeat_at, created_at
+		`SELECT id, slug, name, owner, repo_url, branch, active_commit, environment, project_type, node_ids_json, containers_json, systemd_units_json, compose_path, app_url, health_score, last_audit_json, last_audit_at, manifest_json, ingest_key_prefix, compliance_status, last_heartbeat_at, created_at
 		 FROM projects WHERE id = ? OR slug = ?`, id, id,
-	).Scan(&p.ID, &p.Slug, &p.Name, &p.Owner, &p.RepoURL, &p.Branch, &p.ActiveCommit, &p.Environment, &nodeJSON, &contJSON, &sysJSON, &p.ComposePath, &p.AppURL, &p.HealthScore, &p.LastAuditJSON, &lastAudit, &manJSON, &p.IngestKeyPrefix, &p.ComplianceStatus, &lastHB, &p.CreatedAt)
+	).Scan(&p.ID, &p.Slug, &p.Name, &p.Owner, &p.RepoURL, &p.Branch, &p.ActiveCommit, &p.Environment, &p.ProjectType, &nodeJSON, &contJSON, &sysJSON, &p.ComposePath, &p.AppURL, &p.HealthScore, &p.LastAuditJSON, &lastAudit, &manJSON, &p.IngestKeyPrefix, &p.ComplianceStatus, &lastHB, &p.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
+	p.ProjectType = normalizeProjectType(p.ProjectType)
 	if lastHB.Valid {
 		t := lastHB.Time
 		p.LastHeartbeatAt = &t
@@ -342,7 +345,7 @@ func (s *Store) GetProject(ctx context.Context, id string) (*Project, error) {
 
 func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, slug, name, owner, repo_url, branch, active_commit, environment, node_ids_json, containers_json, systemd_units_json, compose_path, app_url, health_score, last_audit_at, manifest_json, ingest_key_prefix, compliance_status, last_heartbeat_at, created_at
+		`SELECT id, slug, name, owner, repo_url, branch, active_commit, environment, project_type, node_ids_json, containers_json, systemd_units_json, compose_path, app_url, health_score, last_audit_at, manifest_json, ingest_key_prefix, compliance_status, last_heartbeat_at, created_at
 		 FROM projects ORDER BY created_at DESC`,
 	)
 	if err != nil {
@@ -354,9 +357,10 @@ func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 		var p Project
 		var nodeJSON, contJSON, sysJSON, manJSON string
 		var lastHB, lastAudit sql.NullTime
-		if err := rows.Scan(&p.ID, &p.Slug, &p.Name, &p.Owner, &p.RepoURL, &p.Branch, &p.ActiveCommit, &p.Environment, &nodeJSON, &contJSON, &sysJSON, &p.ComposePath, &p.AppURL, &p.HealthScore, &lastAudit, &manJSON, &p.IngestKeyPrefix, &p.ComplianceStatus, &lastHB, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Slug, &p.Name, &p.Owner, &p.RepoURL, &p.Branch, &p.ActiveCommit, &p.Environment, &p.ProjectType, &nodeJSON, &contJSON, &sysJSON, &p.ComposePath, &p.AppURL, &p.HealthScore, &lastAudit, &manJSON, &p.IngestKeyPrefix, &p.ComplianceStatus, &lastHB, &p.CreatedAt); err != nil {
 			return nil, err
 		}
+		p.ProjectType = normalizeProjectType(p.ProjectType)
 		if lastHB.Valid {
 			t := lastHB.Time
 			p.LastHeartbeatAt = &t
@@ -379,10 +383,17 @@ func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) UpdateProjectSettings(ctx context.Context, id, appURL, composePath, repoURL string, nodeIDs, containers []string) (*Project, error) {
+func normalizeProjectType(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "static") {
+		return "static"
+	}
+	return "vps"
+}
+
+func (s *Store) UpdateProjectSettings(ctx context.Context, id, projectType, appURL, composePath, repoURL string, nodeIDs, containers []string) (*Project, error) {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE projects SET app_url = ?, compose_path = ?, repo_url = ?, node_ids_json = ?, containers_json = ? WHERE id = ?`,
-		appURL, composePath, repoURL, mustJSON(nodeIDs), mustJSON(containers), id,
+		`UPDATE projects SET project_type = ?, app_url = ?, compose_path = ?, repo_url = ?, node_ids_json = ?, containers_json = ? WHERE id = ?`,
+		normalizeProjectType(projectType), appURL, composePath, repoURL, mustJSON(nodeIDs), mustJSON(containers), id,
 	)
 	if err != nil {
 		return nil, err
@@ -566,7 +577,8 @@ func (s *Store) EvaluateCompliance(ctx context.Context) error {
 			}
 		}
 
-		if hasRecentSDK || runningCnt > 0 || epHealthy > 0 {
+		hasRecentAudit := p.ProjectType == "static" && p.AppURL != "" && p.LastAuditAt != nil && now.Sub(*p.LastAuditAt) <= 24*time.Hour && p.HealthScore >= 70
+		if hasRecentSDK || runningCnt > 0 || epHealthy > 0 || hasRecentAudit {
 			if unhealthyCnt > 0 || epDown > 0 {
 				status = "Degraded"
 			} else {

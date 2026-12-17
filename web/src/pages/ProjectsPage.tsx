@@ -55,6 +55,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   // Create modal state
   const [showCreate, setShowCreate] = useState(false)
   const [newName, setNewName] = useState('')
+  const [newProjectType, setNewProjectType] = useState<'vps' | 'static'>('vps')
   const [newRepo, setNewRepo] = useState('')
   const [newAppURL, setNewAppURL] = useState('')
   const [newComposePath, setNewComposePath] = useState('')
@@ -63,6 +64,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const [createdKey, setCreatedKey] = useState('')
 
   // Project settings edit state
+  const [editProjectType, setEditProjectType] = useState<'vps' | 'static'>('vps')
   const [editAppURL, setEditAppURL] = useState('')
   const [editRepoURL, setEditRepoURL] = useState('')
   const [editComposePath, setEditComposePath] = useState('')
@@ -102,6 +104,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
     const res = await apiFetch<ProjectDetailPayload>(`/api/v1/projects/${pid}`)
     setDetail(res)
     setManifestText(JSON.stringify(res.project.manifest || {}, null, 2))
+    setEditProjectType(res.project.project_type === 'static' ? 'static' : 'vps')
     setEditAppURL(res.project.app_url || '')
     setEditRepoURL(res.project.repo_url || '')
     setEditComposePath(res.project.compose_path || '')
@@ -133,11 +136,12 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
         method: 'POST',
         body: JSON.stringify({
           name: newName,
+          project_type: newProjectType,
           repo_url: newRepo,
           app_url: newAppURL,
-          compose_path: newComposePath,
-          node_ids: newNode ? [newNode] : [],
-          containers,
+          compose_path: newProjectType === 'static' ? '' : newComposePath,
+          node_ids: newProjectType === 'static' || !newNode ? [] : [newNode],
+          containers: newProjectType === 'static' ? [] : containers,
         }),
       })
       setCreatedKey(res.ingest_key)
@@ -186,11 +190,12 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
       await apiFetch(`/api/v1/projects/${detail.project.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
+          project_type: editProjectType,
           app_url: editAppURL.trim(),
           repo_url: editRepoURL.trim(),
-          compose_path: editComposePath.trim(),
-          node_ids: editNodeId ? [editNodeId] : [],
-          containers,
+          compose_path: editProjectType === 'static' ? '' : editComposePath.trim(),
+          node_ids: editProjectType === 'static' || !editNodeId ? [] : [editNodeId],
+          containers: editProjectType === 'static' ? [] : containers,
         }),
       })
       setSettingsMsg('Project settings saved.')
@@ -300,7 +305,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
             Project Hub <span className="text-ink-display-muted">({projects.length})</span>
           </h1>
           <p className="text-sm text-ink-secondary">
-            Production readiness audit, live `.env`/TLS security checks, runtime container health, Secrets Vault, and Git deploys.
+            Production readiness audit, live .env/TLS security checks, runtime container health, Secrets Vault, and Git deploys.
           </p>
         </div>
         <button
@@ -343,6 +348,11 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
             </div>
             <div className="mt-3 flex items-center gap-2 text-xs text-ink-secondary">
               <span className="rounded-full bg-surface-tile px-2.5 py-0.5">{p.environment}</span>
+              {p.project_type === 'static' && (
+                <span className="rounded-full bg-surface-tile px-2.5 py-0.5 font-medium text-ink-primary">
+                  Static / Edge
+                </span>
+              )}
               <span className="font-mono">{p.active_commit.slice(0, 7) || 'init'}</span>
               <span className="ml-auto text-ink-micro">{timeAgo(p.last_heartbeat_at)}</span>
             </div>
@@ -490,8 +500,9 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                 </div>
               )}
 
-              {/* Live linked containers & API/error summary */}
-              <div className="grid gap-5 lg:grid-cols-2">
+              {/* Live linked containers & API/error summary (VPS/full-stack projects) */}
+              {detail.project.project_type !== 'static' && (
+                <div className="grid gap-5 lg:grid-cols-2">
                 <div className="rounded-[24px] border border-hairline bg-canvas p-5">
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold">Linked Containers ({detail.containers?.length || 0})</h3>
@@ -568,6 +579,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                   </div>
                 </div>
               </div>
+              )}
 
               {/* Editable project settings + delete */}
               <form onSubmit={handleSaveSettings} className="rounded-[24px] border border-hairline bg-canvas p-5">
@@ -624,35 +636,22 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
 
                 <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   <div>
+                    <label className="block text-xs font-medium text-ink-secondary">Project Type</label>
+                    <select
+                      value={editProjectType}
+                      onChange={(e) => setEditProjectType(e.target.value === 'static' ? 'static' : 'vps')}
+                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 text-xs text-ink-primary"
+                    >
+                      <option value="vps">VPS / Full-Stack (Docker + DB)</option>
+                      <option value="static">Static / Cloudflare / Edge</option>
+                    </select>
+                  </div>
+                  <div>
                     <label className="block text-xs font-medium text-ink-secondary">Live App URL</label>
                     <input
                       value={editAppURL}
                       onChange={(e) => setEditAppURL(e.target.value)}
                       placeholder="https://app.reynaldirafi.my.id"
-                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary">Target VPS Node</label>
-                    <select
-                      value={editNodeId}
-                      onChange={(e) => setEditNodeId(e.target.value)}
-                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 text-xs text-ink-primary"
-                    >
-                      <option value="">Unassigned</option>
-                      {nodes.map((n) => (
-                        <option key={n.id} value={n.id}>
-                          {n.name} ({n.hostname})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-ink-secondary">Container Names (comma-separated)</label>
-                    <input
-                      value={editContainers}
-                      onChange={(e) => setEditContainers(e.target.value)}
-                      placeholder="web-app, api-server"
                       className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
                     />
                   </div>
@@ -665,15 +664,43 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                       className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
                     />
                   </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-ink-secondary">Docker Compose Path on VPS</label>
-                    <input
-                      value={editComposePath}
-                      onChange={(e) => setEditComposePath(e.target.value)}
-                      placeholder="/opt/my-app/docker-compose.yml"
-                      className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
-                    />
-                  </div>
+                  {editProjectType === 'vps' && (
+                    <>
+                      <div>
+                        <label className="block text-xs font-medium text-ink-secondary">Target VPS Node</label>
+                        <select
+                          value={editNodeId}
+                          onChange={(e) => setEditNodeId(e.target.value)}
+                          className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 text-xs text-ink-primary"
+                        >
+                          <option value="">Unassigned</option>
+                          {nodes.map((n) => (
+                            <option key={n.id} value={n.id}>
+                              {n.name} ({n.hostname})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-ink-secondary">Container Names (comma-separated)</label>
+                        <input
+                          value={editContainers}
+                          onChange={(e) => setEditContainers(e.target.value)}
+                          placeholder="web-app, api-server"
+                          className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-ink-secondary">Docker Compose Path on VPS</label>
+                        <input
+                          value={editComposePath}
+                          onChange={(e) => setEditComposePath(e.target.value)}
+                          placeholder="/opt/my-app/docker-compose.yml"
+                          className="mt-1 w-full rounded-[12px] bg-surface-tile px-3 py-2 font-mono text-xs text-ink-primary"
+                        />
+                      </div>
+                    </>
+                  )}
                 </div>
               </form>
             </div>
@@ -900,13 +927,21 @@ app.use(createNodosMiddleware({
                   required
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
-                  placeholder="Project Name (e.g. Portfolio Web)"
+                  placeholder="Project Name (e.g. Caldera Oven)"
                   className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
                 />
+                <select
+                  value={newProjectType}
+                  onChange={(e) => setNewProjectType(e.target.value === 'static' ? 'static' : 'vps')}
+                  className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
+                >
+                  <option value="vps">VPS / Full-Stack (Docker + DB)</option>
+                  <option value="static">Static / Cloudflare / Edge</option>
+                </select>
                 <input
                   value={newAppURL}
                   onChange={(e) => setNewAppURL(e.target.value)}
-                  placeholder="Live App URL (e.g. https://reynaldirafi.my.id)"
+                  placeholder="Live App URL (e.g. https://www.calderaoven.web.id)"
                   className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 font-mono text-xs"
                 />
                 <input
@@ -915,30 +950,34 @@ app.use(createNodosMiddleware({
                   placeholder="Git Repository (e.g. https://github.com/user/repo)"
                   className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
                 />
-                <select
-                  value={newNode}
-                  onChange={(e) => setNewNode(e.target.value)}
-                  className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
-                >
-                  <option value="">Select Target VPS Node (optional)</option>
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.name} ({n.hostname})
-                    </option>
-                  ))}
-                </select>
-                <input
-                  value={newComposePath}
-                  onChange={(e) => setNewComposePath(e.target.value)}
-                  placeholder="Compose Path on VPS (optional, e.g. /opt/app/docker-compose.yml)"
-                  className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 font-mono text-xs"
-                />
-                <input
-                  value={newContainers}
-                  onChange={(e) => setNewContainers(e.target.value)}
-                  placeholder="Container names comma-separated (e.g. billing-api, worker)"
-                  className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
-                />
+                {newProjectType === 'vps' && (
+                  <>
+                    <select
+                      value={newNode}
+                      onChange={(e) => setNewNode(e.target.value)}
+                      className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
+                    >
+                      <option value="">Select Target VPS Node (optional)</option>
+                      {nodes.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.name} ({n.hostname})
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      value={newComposePath}
+                      onChange={(e) => setNewComposePath(e.target.value)}
+                      placeholder="Compose Path on VPS (optional, e.g. /opt/app/docker-compose.yml)"
+                      className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 font-mono text-xs"
+                    />
+                    <input
+                      value={newContainers}
+                      onChange={(e) => setNewContainers(e.target.value)}
+                      placeholder="Container names comma-separated (e.g. billing-api, worker)"
+                      className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
+                    />
+                  </>
+                )}
                 {actionErr && (
                   <div className="rounded-[12px] border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
                     {actionErr}

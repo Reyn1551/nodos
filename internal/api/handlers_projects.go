@@ -31,6 +31,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		RepoURL      string   `json:"repo_url"`
 		Branch       string   `json:"branch"`
 		Environment  string   `json:"environment"`
+		ProjectType  string   `json:"project_type"`
 		NodeIDs      []string `json:"node_ids"`
 		Containers   []string `json:"containers"`
 		SystemdUnits []string `json:"systemd_units"`
@@ -64,6 +65,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		RepoURL:      cleanLine(req.RepoURL),
 		Branch:       cleanLine(req.Branch),
 		Environment:  cleanLine(req.Environment),
+		ProjectType:  cleanLine(req.ProjectType),
 		NodeIDs:      req.NodeIDs,
 		Containers:   req.Containers,
 		SystemdUnits: req.SystemdUnits,
@@ -123,6 +125,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		ProjectType *string  `json:"project_type"`
 		AppURL      *string  `json:"app_url"`
 		ComposePath *string  `json:"compose_path"`
 		RepoURL     *string  `json:"repo_url"`
@@ -132,6 +135,10 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
+	}
+	projectType := cur.ProjectType
+	if req.ProjectType != nil {
+		projectType = cleanLine(*req.ProjectType)
 	}
 	appURL := cur.AppURL
 	if req.AppURL != nil {
@@ -167,7 +174,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	if req.Containers != nil {
 		containers = req.Containers
 	}
-	updated, err := s.store.UpdateProjectSettings(r.Context(), cur.ID, appURL, composePath, repoURL, nodeIDs, containers)
+	updated, err := s.store.UpdateProjectSettings(r.Context(), cur.ID, projectType, appURL, composePath, repoURL, nodeIDs, containers)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

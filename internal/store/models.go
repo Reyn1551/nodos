@@ -65,6 +65,7 @@ type Project struct {
 	Branch           string                  `json:"branch"`
 	ActiveCommit     string                  `json:"active_commit"`
 	Environment      string                  `json:"environment"`
+	ProjectType      string                  `json:"project_type"`
 	NodeIDs          []string                `json:"node_ids"`
 	Containers       []string                `json:"containers"`
 	SystemdUnits     []string                `json:"systemd_units"`
