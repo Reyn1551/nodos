@@ -782,3 +782,76 @@ func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectAutoDiscoverAPIs(t *testing.T) {
+	t.Setenv("NODOS_ALLOW_PRIVATE_TARGETS", "true")
+	handler, _, _, tm := setupTestServerFull(t)
+
+	tok, err := tm.SignToken("u-disc", "owner@nodos.local", "Owner", "owner", time.Hour)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	var srvURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/openapi.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"paths":{"/api/items":{"get":{},"post":{}},"/api/items/{id}":{"get":{}}}}`))
+		case "/sitemap.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<urlset><url><loc>` + srvURL + `/</loc></url><url><loc>` + srvURL + `/about</loc></url><url><loc>` + srvURL + `/pricing</loc></url><url><loc>` + srvURL + `/logo.png</loc></url></urlset>`))
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<!doctype html><html><body>SPA</body></html>`))
+		}
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	srvURL = ts.URL
+
+	// Creating project with app_url auto-registers primary Home endpoint
+	createRR := doReq(t, handler, http.MethodPost, "/api/v1/projects", tok, nil, map[string]any{
+		"name":         "AutoApp",
+		"project_type": "static",
+		"app_url":      srvURL,
+	})
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("create project failed: %d (%s)", createRR.Code, createRR.Body.String())
+	}
+	var createRes struct {
+		Project store.Project `json:"project"`
+	}
+	_ = json.Unmarshal(createRR.Body.Bytes(), &createRes)
+
+	// Discover endpoints from OpenAPI, health probe, and sitemap
+	disc1RR := doReq(t, handler, http.MethodPost, "/api/v1/projects/"+createRes.Project.ID+"/discover-apis", tok, nil, nil)
+	if disc1RR.Code != http.StatusOK {
+		t.Fatalf("discover 1 failed: %d (%s)", disc1RR.Code, disc1RR.Body.String())
+	}
+	var res1 DiscoverAPIsResult
+	_ = json.Unmarshal(disc1RR.Body.Bytes(), &res1)
+	if res1.AddedCount < 4 {
+		t.Fatalf("expected at least 4 newly discovered routes (/healthz, /api/items, /about, /pricing), got %d (%+v)", res1.AddedCount, res1.Endpoints)
+	}
+	for _, ep := range res1.Endpoints {
+		if strings.Contains(ep.URL, "{id}") || strings.HasSuffix(ep.URL, "/logo.png") || strings.HasSuffix(ep.URL, "/status") {
+			t.Fatalf("unexpected parameterized/asset/HTML-fallback endpoint registered: %q", ep.URL)
+		}
+	}
+
+	// Re-running discovery must deduplicate and add 0 duplicates
+	disc2RR := doReq(t, handler, http.MethodPost, "/api/v1/projects/"+createRes.Project.ID+"/discover-apis", tok, nil, nil)
+	if disc2RR.Code != http.StatusOK {
+		t.Fatalf("discover 2 failed: %d", disc2RR.Code)
+	}
+	var res2 DiscoverAPIsResult
+	_ = json.Unmarshal(disc2RR.Body.Bytes(), &res2)
+	if res2.AddedCount != 0 || res2.TotalCount != res1.TotalCount {
+		t.Fatalf("expected 0 new routes on second discovery, got added=%d total=%d (want %d)", res2.AddedCount, res2.TotalCount, res1.TotalCount)
+	}
+}

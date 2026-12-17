@@ -76,6 +76,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	_ = s.ensurePrimaryProjectEndpoint(r.Context(), p)
 	s.audit(r, "project.create", "project", p.ID, "Registered project "+p.Name)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"project":    p,
@@ -100,6 +101,13 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 			linkedContainers = append(linkedContainers, c)
 		}
 	}
+	allEndpoints, _ := s.store.ListAPIEndpoints(r.Context())
+	projectEndpoints := make([]store.APIEndpoint, 0)
+	for _, ep := range allEndpoints {
+		if ep.ProjectID == p.ID {
+			projectEndpoints = append(projectEndpoints, ep)
+		}
+	}
 	var lastAudit *ProjectAuditReport
 	if p.LastAuditJSON != "" {
 		var rep ProjectAuditReport
@@ -113,6 +121,7 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		"api_metrics": metrics,
 		"errors":      errorsList,
 		"containers":  linkedContainers,
+		"endpoints":   projectEndpoints,
 		"audit":       lastAudit,
 	})
 }
@@ -179,6 +188,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = s.ensurePrimaryProjectEndpoint(r.Context(), updated)
 	s.audit(r, "project.update", "project", updated.ID, "Updated project configuration")
 	writeJSON(w, http.StatusOK, map[string]any{"project": updated})
 }
