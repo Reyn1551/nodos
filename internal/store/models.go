@@ -69,6 +69,10 @@ type Project struct {
 	Containers       []string                `json:"containers"`
 	SystemdUnits     []string                `json:"systemd_units"`
 	ComposePath      string                  `json:"compose_path,omitempty"`
+	AppURL           string                  `json:"app_url,omitempty"`
+	HealthScore      int                     `json:"health_score"`
+	LastAuditJSON    string                  `json:"-"`
+	LastAuditAt      *time.Time              `json:"last_audit_at,omitempty"`
 	Manifest         *protocol.NodosManifest `json:"manifest,omitempty"`
 	IngestKeyPrefix  string                  `json:"ingest_key_prefix"`
 	ComplianceStatus string                  `json:"compliance_status"`

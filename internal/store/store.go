@@ -122,6 +122,10 @@ CREATE TABLE IF NOT EXISTS projects (
 	containers_json TEXT NOT NULL DEFAULT '[]',
 	systemd_units_json TEXT NOT NULL DEFAULT '[]',
 	compose_path TEXT NOT NULL DEFAULT '',
+	app_url TEXT NOT NULL DEFAULT '',
+	health_score INTEGER NOT NULL DEFAULT 0,
+	last_audit_json TEXT NOT NULL DEFAULT '',
+	last_audit_at DATETIME,
 	manifest_json TEXT NOT NULL DEFAULT '{}',
 	ingest_key_hash TEXT NOT NULL,
 	ingest_key_prefix TEXT NOT NULL,
@@ -321,7 +325,45 @@ CREATE INDEX IF NOT EXISTS idx_error_groups_project_seen ON error_groups(project
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err
 	}
-	return s.ensureUserTOTPColumns()
+	if err := s.ensureUserTOTPColumns(); err != nil {
+		return err
+	}
+	return s.ensureProjectAuditColumns()
+}
+
+func (s *Store) ensureProjectAuditColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(projects)`)
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			cols[name] = true
+		}
+	}
+	rows.Close()
+	migrations := []struct {
+		col string
+		sql string
+	}{
+		{"app_url", `ALTER TABLE projects ADD COLUMN app_url TEXT NOT NULL DEFAULT ''`},
+		{"health_score", `ALTER TABLE projects ADD COLUMN health_score INTEGER NOT NULL DEFAULT 0`},
+		{"last_audit_json", `ALTER TABLE projects ADD COLUMN last_audit_json TEXT NOT NULL DEFAULT ''`},
+		{"last_audit_at", `ALTER TABLE projects ADD COLUMN last_audit_at DATETIME`},
+	}
+	for _, m := range migrations {
+		if !cols[m.col] {
+			if _, err := s.db.Exec(m.sql); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) ensureUserTOTPColumns() error {
