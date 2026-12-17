@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,9 +21,9 @@ func (s *Store) CreateDatabase(ctx context.Context, vault *crypto.Vault, rec Dat
 	}
 	if rec.Port == 0 {
 		switch rec.Engine {
-		case "postgres":
+		case "postgres", "postgresql":
 			rec.Port = 5432
-		case "mysql":
+		case "mysql", "mariadb":
 			rec.Port = 3306
 		case "redis":
 			rec.Port = 6379
@@ -105,6 +106,48 @@ func (s *Store) ListDatabases(ctx context.Context) ([]DatabaseRecord, error) {
 func (s *Store) DeleteDatabase(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM databases WHERE id = ?`, id)
 	return err
+}
+
+// UpdateDatabaseHealth persists live health status, connection counts, byte size, and cache hit ratio.
+func (s *Store) UpdateDatabaseHealth(ctx context.Context, id, status string, activeConns, maxConns int, sizeBytes int64, cacheHitRatio float64) (*DatabaseRecord, error) {
+	normStatus := strings.ToLower(strings.TrimSpace(status))
+	switch normStatus {
+	case "healthy", "degraded", "down":
+	default:
+		normStatus = "healthy"
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE databases
+		 SET status = ?, active_conns = ?, max_conns = CASE WHEN ? > 0 THEN ? ELSE max_conns END, size_bytes = ?, cache_hit_ratio = ?
+		 WHERE id = ?`,
+		normStatus, activeConns, maxConns, maxConns, sizeBytes, cacheHitRatio, id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errors.New("database not found")
+	}
+	return s.GetDatabase(ctx, id)
+}
+
+// UpdateDatabaseProject links or unlinks a database record to a project.
+func (s *Store) UpdateDatabaseProject(ctx context.Context, id, projectID string) (*DatabaseRecord, error) {
+	id = strings.TrimSpace(id)
+	projectID = strings.TrimSpace(projectID)
+	if projectID != "" {
+		if _, err := s.GetProject(ctx, projectID); err != nil {
+			return nil, errors.New("target project not found")
+		}
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE databases SET project_id = ? WHERE id = ?`, projectID, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errors.New("database not found")
+	}
+	return s.GetDatabase(ctx, id)
 }
 
 func (s *Store) CreateDBBackup(ctx context.Context, b DBBackup) (*DBBackup, error) {

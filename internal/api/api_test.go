@@ -994,3 +994,112 @@ func TestProjectAutoLinkDockerAndManualAssign(t *testing.T) {
 		t.Fatalf("expected redis-shared project_id empty after unlink, got %q", unlinkRes.Container.ProjectID)
 	}
 }
+
+func TestProjectAutoDiscoverDatabasesAndAssign(t *testing.T) {
+	handler, st, _, tm := setupTestServerFull(t)
+	ctx := t.Context()
+
+	rawBT, _, err := st.CreateBootstrapToken(ctx, "db-node", "owner")
+	if err != nil {
+		t.Fatalf("bootstrap token: %v", err)
+	}
+	node, _, err := st.ConsumeBootstrapTokenAndEnroll(ctx, rawBT, "db-host", "db-node")
+	if err != nil {
+		t.Fatalf("enroll node: %v", err)
+	}
+
+	if err := st.SaveMetricsBatch(ctx, node.ID, protocol.MetricsBatchPayload{
+		Host: protocol.HostMetrics{Time: time.Now().UTC(), CPUPct: 9.0},
+		Containers: []protocol.ContainerInfo{
+			{ID: "cid-pg", Name: "/shop_db", Image: "postgres:16-alpine", State: "running", Status: "Up 5m", MemLimit: 512},
+			{ID: "cid-rd", Name: "/shop_redis", Image: "redis:7-alpine", State: "running", Status: "Up 5m", MemLimit: 256},
+			{ID: "cid-web", Name: "/shop_web", Image: "nginx:alpine", State: "running", Status: "Up 5m", MemLimit: 128},
+		},
+	}); err != nil {
+		t.Fatalf("save metrics batch: %v", err)
+	}
+
+	tok, err := tm.SignToken("u-db-owner", "owner@nodos.local", "Owner", "owner", time.Hour)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	// Create Shop App (VPS project); auto-link Docker + DB discovery should bind shop_db and shop_redis
+	createRR := doReq(t, handler, http.MethodPost, "/api/v1/projects", tok, nil, map[string]any{
+		"name":         "Shop App",
+		"project_type": "vps",
+		"repo_url":     "https://github.com/test/shop.git",
+	})
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("create project failed: %d (%s)", createRR.Code, createRR.Body.String())
+	}
+	var createRes struct {
+		Project store.Project `json:"project"`
+	}
+	_ = json.Unmarshal(createRR.Body.Bytes(), &createRes)
+	shopID := createRes.Project.ID
+
+	// GET /api/v1/projects/{id} must include both auto-detected databases
+	detailRR := doReq(t, handler, http.MethodGet, "/api/v1/projects/"+shopID, tok, nil, nil)
+	if detailRR.Code != http.StatusOK {
+		t.Fatalf("get project detail failed: %d", detailRR.Code)
+	}
+	var detailRes struct {
+		Databases []store.DatabaseRecord `json:"databases"`
+	}
+	_ = json.Unmarshal(detailRR.Body.Bytes(), &detailRes)
+	if len(detailRes.Databases) != 2 {
+		t.Fatalf("expected 2 auto-detected databases, got %d (%+v)", len(detailRes.Databases), detailRes.Databases)
+	}
+	seenHosts := map[string]string{}
+	for _, d := range detailRes.Databases {
+		seenHosts[d.Host] = d.Engine
+		if d.Name == "shop_web" {
+			t.Fatalf("non-DB container shop_web should not be registered as a database")
+		}
+	}
+	if seenHosts["docker:shop_db"] != "postgres" || seenHosts["docker:shop_redis"] != "redis" {
+		t.Fatalf("unexpected discovered DBs: %+v", seenHosts)
+	}
+
+	// Re-running project DB discovery must be idempotent (added_count == 0, total_count == 2)
+	discRR := doReq(t, handler, http.MethodPost, "/api/v1/projects/"+shopID+"/discover-databases", tok, nil, nil)
+	if discRR.Code != http.StatusOK {
+		t.Fatalf("discover-databases failed: %d (%s)", discRR.Code, discRR.Body.String())
+	}
+	var discRes DiscoverDatabasesResult
+	_ = json.Unmarshal(discRR.Body.Bytes(), &discRes)
+	if discRes.AddedCount != 0 || discRes.TotalCount != 2 {
+		t.Fatalf("expected idempotent added=0 total=2, got added=%d total=%d", discRes.AddedCount, discRes.TotalCount)
+	}
+
+	// Unlink and re-link via PATCH /api/v1/databases/{dbId}/project
+	dbID := detailRes.Databases[0].ID
+	unlinkRR := doReq(t, handler, http.MethodPatch, "/api/v1/databases/"+dbID+"/project", tok, nil, map[string]any{
+		"project_id": "",
+	})
+	if unlinkRR.Code != http.StatusOK {
+		t.Fatalf("unlink database failed: %d (%s)", unlinkRR.Code, unlinkRR.Body.String())
+	}
+	var unlinkRes struct {
+		Database store.DatabaseRecord `json:"database"`
+	}
+	_ = json.Unmarshal(unlinkRR.Body.Bytes(), &unlinkRes)
+	if unlinkRes.Database.ProjectID != "" {
+		t.Fatalf("expected empty project_id after unlink, got %q", unlinkRes.Database.ProjectID)
+	}
+
+	relinkRR := doReq(t, handler, http.MethodPatch, "/api/v1/databases/"+dbID+"/project", tok, nil, map[string]any{
+		"project_id": shopID,
+	})
+	if relinkRR.Code != http.StatusOK {
+		t.Fatalf("relink database failed: %d (%s)", relinkRR.Code, relinkRR.Body.String())
+	}
+	var relinkRes struct {
+		Database store.DatabaseRecord `json:"database"`
+	}
+	_ = json.Unmarshal(relinkRR.Body.Bytes(), &relinkRes)
+	if relinkRes.Database.ProjectID != shopID {
+		t.Fatalf("expected project_id %q after relink, got %q", shopID, relinkRes.Database.ProjectID)
+	}
+}

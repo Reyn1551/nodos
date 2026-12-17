@@ -525,7 +525,7 @@ func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
 				Title:    "Database Backup Hygiene",
 				Status:   "warn",
 				Detail:   "No database is linked to this project in Nodos Databases.",
-				Fix:      "If your app stores state in Postgres/MySQL/SQLite, register it under Databases with project linkage to track automated backups.",
+				Fix:      "Click Auto-Detect Databases above (or register your Postgres/MySQL/Redis/SQLite under Databases) to track health and automated backups.",
 			})
 		} else if len(staleBackups) > 0 {
 			checks = append(checks, ProjectAuditCheck{

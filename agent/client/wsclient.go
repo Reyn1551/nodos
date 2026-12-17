@@ -576,6 +576,32 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 		resp.Success = true
 		resp.Stdout = out
 
+	case "db_health":
+		rep, err := collector.CheckDatabaseHealth(ctx, req.Target, req.Args)
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		resp.Success = true
+		resp.Stdout = rep.Detail
+		if raw, merr := json.Marshal(rep); merr == nil {
+			resp.Data = raw
+		}
+
+	case "db_inspect_container":
+		dbName, user, err := collector.InspectDockerDBMeta(ctx, req.Target, req.Args["engine"])
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		resp.Success = true
+		if raw, merr := json.Marshal(map[string]string{
+			"db_name":  dbName,
+			"username": user,
+		}); merr == nil {
+			resp.Data = raw
+		}
+
 	case "deploy_run":
 		cleanCompose, err := security.ValidateComposePath(req.Target)
 		if err != nil {

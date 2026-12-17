@@ -199,9 +199,13 @@ func (s *Server) handleRestoreDBBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "confirm_name must exactly match target db_name: "+db.DBName)
 		return
 	}
-	if strings.TrimSpace(req.BackupPath) == "" || strings.Contains(req.BackupPath, "..") || !strings.HasSuffix(req.BackupPath, ".sql.gz") {
-		writeError(w, http.StatusBadRequest, "invalid backup_path: must be a .sql.gz snapshot path")
+	if strings.TrimSpace(req.BackupPath) == "" || strings.Contains(req.BackupPath, "..") || (!strings.HasSuffix(req.BackupPath, ".sql.gz") && !strings.HasSuffix(req.BackupPath, ".rdb.gz")) {
+		writeError(w, http.StatusBadRequest, "invalid backup_path: must be a .sql.gz or .rdb.gz snapshot path")
 		return
+	}
+	dsn := ""
+	if db.EncryptedDSN != "" {
+		dsn, _ = s.vault.Decrypt(db.EncryptedDSN)
 	}
 
 	s.audit(r, "database.restore", "database", db.ID, "Restore requested from "+req.BackupPath)
@@ -213,6 +217,7 @@ func (s *Server) handleRestoreDBBackup(w http.ResponseWriter, r *http.Request) {
 			"host":        db.Host,
 			"port":        fmt.Sprintf("%d", db.Port),
 			"username":    db.Username,
+			"dsn":         dsn,
 			"backup_path": req.BackupPath,
 		},
 		TimeoutSec: 90,

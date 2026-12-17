@@ -79,6 +79,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	_ = s.ensurePrimaryProjectEndpoint(r.Context(), p)
 	if p.ProjectType != "static" {
 		_, _ = s.autoLinkProjectDocker(r.Context(), p)
+		_, _ = s.discoverDatabases(r.Context(), p.ID)
 		if refreshed, gerr := s.store.GetProject(r.Context(), p.ID); gerr == nil {
 			p = refreshed
 		}
@@ -114,6 +115,13 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 			projectEndpoints = append(projectEndpoints, ep)
 		}
 	}
+	allDBs, _ := s.store.ListDatabases(r.Context())
+	projectDBs := make([]store.DatabaseRecord, 0)
+	for _, db := range allDBs {
+		if db.ProjectID == p.ID {
+			projectDBs = append(projectDBs, db)
+		}
+	}
 	var lastAudit *ProjectAuditReport
 	if p.LastAuditJSON != "" {
 		var rep ProjectAuditReport
@@ -128,6 +136,7 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		"errors":      errorsList,
 		"containers":  linkedContainers,
 		"endpoints":   projectEndpoints,
+		"databases":   projectDBs,
 		"audit":       lastAudit,
 	})
 }

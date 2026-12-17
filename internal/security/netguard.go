@@ -226,14 +226,14 @@ func ValidateComposePath(p string) (string, error) {
 	return clean, nil
 }
 
-// ValidateBackupPath ensures backup restore reads only .sql.gz snapshots inside authorized backup directories.
+// ValidateBackupPath ensures backup restore reads only .sql.gz or .rdb.gz snapshots inside authorized backup directories.
 func ValidateBackupPath(p string, allowedDirs []string) (string, error) {
 	if strings.TrimSpace(p) == "" || strings.ContainsRune(p, '\x00') {
 		return "", errors.New("backup_path is required")
 	}
 	clean := filepath.Clean(p)
-	if !filepath.IsAbs(clean) || !strings.HasSuffix(clean, ".sql.gz") {
-		return "", errors.New("backup_path must be an absolute .sql.gz file")
+	if !filepath.IsAbs(clean) || (!strings.HasSuffix(clean, ".sql.gz") && !strings.HasSuffix(clean, ".rdb.gz")) {
+		return "", errors.New("backup_path must be an absolute .sql.gz or .rdb.gz file")
 	}
 	if !isUnderAnyRoot(clean, allowedDirs) {
 		return "", errors.New("backup_path must reside inside the authorized backup directory")
