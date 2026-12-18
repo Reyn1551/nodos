@@ -291,6 +291,15 @@ export function VpsFleetPage({ nodes, onRefresh, onOpenConnectVPS }: VpsFleetPag
               <p className="mt-1 break-words font-mono text-xs text-ink-secondary">
                 {detail.spec?.os} · Kernel {detail.spec?.kernel} · {detail.spec?.arch} · Agent {detail.agent_version}
               </p>
+              {detail.updates && (
+                <p className={`mt-1 text-xs ${detail.updates.pending_security > 0 || detail.updates.reboot_required ? 'text-warn-ink' : 'text-ink-secondary'}`}>
+                  {detail.updates.error
+                    ? `OS updates: ${detail.updates.error}`
+                    : `OS updates (${detail.updates.manager}): ${detail.updates.pending_total} pending, ${detail.updates.pending_security} security${
+                        detail.updates.reboot_required ? ', reboot required' : ''
+                      } · checked ${timeAgo(detail.updates.checked_at)}`}
+                </p>
+              )}
             </div>
 
             <div className="flex max-w-full items-center gap-2">

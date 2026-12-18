@@ -3,6 +3,7 @@ import { X, Copy, Check } from 'lucide-react'
 import {
   ContainerRecord,
   DatabaseRecord,
+  InboxPayload,
   OverviewStats,
   PageKey,
   Project,
@@ -21,6 +22,8 @@ import { DatabasesPage } from './pages/DatabasesPage'
 import { ApisPage } from './pages/ApisPage'
 import { AlertsAuditPage } from './pages/AlertsAuditPage'
 import { FullTerminalPage } from './pages/FullTerminalPage'
+import { InboxPage } from './pages/InboxPage'
+import { SettingsPage } from './pages/SettingsPage'
 
 export function App() {
   const [terminalNodeId, setTerminalNodeId] = useState<string>(
@@ -37,6 +40,9 @@ export function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [containers, setContainers] = useState<ContainerRecord[]>([])
   const [databases, setDatabases] = useState<DatabaseRecord[]>([])
+  const [inbox, setInbox] = useState<InboxPayload | null>(null)
+  const [inboxLoading, setInboxLoading] = useState(false)
+  const [inboxError, setInboxError] = useState('')
 
   const [wsConnected, setWsConnected] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -68,8 +74,22 @@ export function App() {
   const [secErr, setSecErr] = useState('')
   const [copiedSecret, setCopiedSecret] = useState(false)
 
+  const refreshInbox = useCallback(async () => {
+    if (!getToken()) return
+    setInboxLoading(true)
+    try {
+      setInbox(await apiFetch<InboxPayload>('/api/v1/inbox'))
+      setInboxError('')
+    } catch (err: any) {
+      setInboxError(err?.message || 'request failed')
+    } finally {
+      setInboxLoading(false)
+    }
+  }, [])
+
   const refreshAll = useCallback(async () => {
     if (!getToken()) return
+    void refreshInbox()
     try {
       const [ov, nd, pr, dk, db] = await Promise.all([
         apiFetch<OverviewStats>(`/api/v1/overview?range=${overviewRangeRef.current}`),
@@ -86,7 +106,7 @@ export function App() {
     } catch {
       // handled gracefully
     }
-  }, [])
+  }, [refreshInbox])
 
   useEffect(() => {
     overviewRangeRef.current = overviewRange
@@ -262,6 +282,25 @@ export function App() {
     )
   }
 
+  const openSecurity = () => {
+    setSecMsg('')
+    setSecErr('')
+    setTotpSetup(null)
+    setTotpCode('')
+    setDisablePass('')
+    setDisableOtp('')
+    setCurPass('')
+    setNewPass('')
+    setSecurityOpen(true)
+    apiFetch<{ enabled: boolean }>('/api/v1/auth/totp/status')
+      .then((r) => setTotpEnabled(r.enabled))
+      .catch(() => {})
+  }
+
+  const inboxItems = inbox?.items || []
+  const notifyMissing = inboxItems.some((it) => it.id === 'setup:notify')
+  const weakPassword = inboxItems.some((it) => it.id === 'security:default-password')
+
   return (
     <div className="min-h-screen overflow-x-hidden bg-canvas pb-16">
       <Navbar
@@ -274,29 +313,40 @@ export function App() {
           setConnectOpen(true)
         }}
         onOpenSearch={() => setSearchOpen(true)}
-        onOpenSecurity={() => {
-          setSecMsg('')
-          setSecErr('')
-          setTotpSetup(null)
-          setTotpCode('')
-          setDisablePass('')
-          setDisableOtp('')
-          setCurPass('')
-          setNewPass('')
-          setSecurityOpen(true)
-          apiFetch<{ enabled: boolean }>('/api/v1/auth/totp/status')
-            .then((r) => setTotpEnabled(r.enabled))
-            .catch(() => {})
-        }}
+        onOpenSecurity={openSecurity}
         onLogout={() => {
           setToken('')
           setUser(null)
         }}
         wsConnected={wsConnected}
         user={user}
+        inboxCount={inboxItems.filter((it) => it.severity !== 'info').length}
+        inboxCritical={inbox?.counts?.critical || 0}
       />
 
       <main className="mx-auto mt-5 max-w-[1440px] px-3 sm:mt-8 sm:px-6">
+        {weakPassword && (
+          <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-danger-line bg-danger-soft px-4 py-3 text-sm text-danger">
+            <span>An admin account still uses the published default password. Anyone who finds this page can log in.</span>
+            <button
+              onClick={openSecurity}
+              className="min-h-11 rounded-[12px] bg-danger px-4 font-semibold text-white transition hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger"
+            >
+              Change password
+            </button>
+          </div>
+        )}
+        {notifyMissing && page !== 'settings' && (
+          <div role="status" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-warn-line bg-warn-soft px-4 py-3 text-sm text-warn-ink">
+            <span>No notification channel is set, so nobody hears about outages, failed backups or failed deploys.</span>
+            <button
+              onClick={() => setPage('settings')}
+              className="min-h-11 rounded-[12px] border border-warn-line bg-canvas px-4 font-semibold text-ink-primary transition hover:bg-surface-outer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
+            >
+              Set up notifications
+            </button>
+          </div>
+        )}
         {page === 'overview' && (
           <OverviewPage
             stats={overview}
@@ -338,6 +388,17 @@ export function App() {
         )}
         {page === 'apis' && <ApisPage projects={projects} />}
         {page === 'alerts' && <AlertsAuditPage />}
+        {page === 'inbox' && (
+          <InboxPage
+            inbox={inbox}
+            loading={inboxLoading}
+            error={inboxError}
+            onRefresh={() => void refreshInbox()}
+            onNavigate={setPage}
+            onOpenSecurity={openSecurity}
+          />
+        )}
+        {page === 'settings' && <SettingsPage onSaved={() => void refreshInbox()} />}
       </main>
 
       <CommandPalette
@@ -623,6 +684,7 @@ export function App() {
                     setCurPass('')
                     setNewPass('')
                     setSecMsg('Password updated successfully.')
+                    void refreshInbox()
                   } catch (err: any) {
                     setSecErr(err.message || 'Failed to update password')
                   }

@@ -7,9 +7,34 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/reynboo/nodos/internal/auth"
-	"github.com/reynboo/nodos/internal/security"
+	"github.com/reynboo/nodos/internal/monitor"
 	"github.com/reynboo/nodos/internal/store"
 )
+
+// alertRuleView hides the stored channel target and shows a masked hint instead.
+type alertRuleView struct {
+	store.AlertRule
+	ChannelTarget      string `json:"channel_target"`
+	ChannelTargetHint  string `json:"channel_target_hint,omitempty"`
+	UsesDefaultChannel bool   `json:"uses_default_channel"`
+	MetricDescription  string `json:"metric_description,omitempty"`
+}
+
+func (s *Server) ruleView(rule store.AlertRule) alertRuleView {
+	v := alertRuleView{AlertRule: rule, MetricDescription: monitor.MetricTypes[rule.MetricType]}
+	if strings.TrimSpace(rule.ChannelTarget) == "" {
+		v.UsesDefaultChannel = true
+		return v
+	}
+	plain, err := s.openSecret(rule.ChannelTarget)
+	if err != nil {
+		v.ChannelTargetHint = "(cannot decrypt, using default channel)"
+		v.UsesDefaultChannel = true
+		return v
+	}
+	v.ChannelTargetHint = monitor.MaskChannelTarget(rule.ChannelType, plain)
+	return v
+}
 
 func (s *Server) handleListAlertRules(w http.ResponseWriter, r *http.Request) {
 	items, err := s.store.ListAlertRules(r.Context())
@@ -17,7 +42,11 @@ func (s *Server) handleListAlertRules(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	out := make([]alertRuleView, 0, len(items))
+	for _, it := range items {
+		out = append(out, s.ruleView(it))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out, "metric_types": monitor.MetricTypes})
 }
 
 func (s *Server) handleCreateAlertRule(w http.ResponseWriter, r *http.Request) {
@@ -35,33 +64,33 @@ func (s *Server) handleCreateAlertRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	validMetrics := map[string]bool{
-		"node_offline": true, "cpu_pct": true, "disk_pct": true, "endpoint_down": true,
-	}
-	if !validMetrics[req.MetricType] {
+	if _, ok := monitor.MetricTypes[req.MetricType]; !ok {
 		writeError(w, http.StatusBadRequest, "invalid metric_type")
 		return
 	}
-	req.ChannelType = strings.ToLower(strings.TrimSpace(req.ChannelType))
-	if req.ChannelType == "" {
-		req.ChannelType = "webhook"
-	}
-	if req.ChannelType != "webhook" && req.ChannelType != "discord" && req.ChannelType != "telegram" {
-		writeError(w, http.StatusBadRequest, "channel_type must be webhook, discord, or telegram")
+	if strings.TrimSpace(req.Name) == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
 		return
 	}
+	if req.Threshold < 0 || req.DurationSec < 0 || req.CooldownSec < 0 || req.DurationSec > 86400 || req.CooldownSec > 30*86400 {
+		writeError(w, http.StatusBadRequest, "threshold, duration_sec and cooldown_sec must be non-negative (duration up to 1 day, cooldown up to 30 days)")
+		return
+	}
+	req.ChannelType = strings.ToLower(strings.TrimSpace(req.ChannelType))
 	target := strings.TrimSpace(req.ChannelTarget)
-	if target != "" {
-		if req.ChannelType == "telegram" && strings.Contains(target, "|") {
-			if strings.ContainsAny(target, " \t\r\n") {
-				writeError(w, http.StatusBadRequest, "invalid telegram token|chatID target")
-				return
-			}
-		} else {
-			if _, err := security.ValidateHTTPURL(target, security.AllowPrivateTargets()); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid channel_target URL: "+err.Error())
-				return
-			}
+	sealed := ""
+	if target == "" {
+		// No target: the rule follows the instance default channel from Settings.
+		req.ChannelType = "default"
+	} else {
+		if err := monitor.ValidateChannel(monitor.Channel{Type: req.ChannelType, Target: target}); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var err error
+		if sealed, err = s.sealSecret(target); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encrypt channel target")
+			return
 		}
 	}
 
@@ -73,7 +102,7 @@ func (s *Server) handleCreateAlertRule(w http.ResponseWriter, r *http.Request) {
 		DurationSec:   req.DurationSec,
 		CooldownSec:   req.CooldownSec,
 		ChannelType:   req.ChannelType,
-		ChannelTarget: target,
+		ChannelTarget: sealed,
 		Enabled:       true,
 	})
 	if err != nil {
@@ -81,7 +110,7 @@ func (s *Server) handleCreateAlertRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "alert_rule.create", "alert_rule", rule.ID, rule.Name)
-	writeJSON(w, http.StatusCreated, map[string]any{"rule": rule})
+	writeJSON(w, http.StatusCreated, map[string]any{"rule": s.ruleView(*rule)})
 }
 
 func (s *Server) handleToggleAlertRule(w http.ResponseWriter, r *http.Request) {

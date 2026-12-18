@@ -20,8 +20,12 @@ import (
 	"github.com/reynboo/nodos/internal/store"
 )
 
+const testAdminPassword = "nodos-test-admin-pw-42"
+
 func setupTestServerFull(t *testing.T) (http.Handler, *store.Store, *Server, *auth.TokenManager) {
 	t.Helper()
+	t.Setenv("NODOS_ADMIN_EMAIL", "")
+	t.Setenv("NODOS_ADMIN_PASSWORD", testAdminPassword)
 	dir := t.TempDir()
 	vault, err := crypto.LoadOrCreateVault(dir)
 	if err != nil {
@@ -87,7 +91,7 @@ func TestControlPlaneWorkflow(t *testing.T) {
 
 	// 3. Valid login returns session token
 	rr = doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
-		"email": "admin@nodos.local", "password": "nodos-admin-123",
+		"email": "admin@nodos.local", "password": testAdminPassword,
 	})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 login, got %d: %s", rr.Code, rr.Body.String())
@@ -309,7 +313,7 @@ func TestSSRFAndRBACAndDeployLock(t *testing.T) {
 
 	// Log in as seeded owner
 	rr := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
-		"email": "admin@nodos.local", "password": "nodos-admin-123",
+		"email": "admin@nodos.local", "password": testAdminPassword,
 	})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("login failed: %d %s", rr.Code, rr.Body.String())
@@ -468,7 +472,7 @@ func TestInstallScriptAgentDownloadsAndOverviewRanges(t *testing.T) {
 
 	// 4. Overview endpoints accept live, 24h, and 7d ranges and return empty real latency array when no metrics exist
 	loginRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
-		"email": "admin@nodos.local", "password": "nodos-admin-123",
+		"email": "admin@nodos.local", "password": testAdminPassword,
 	})
 	if loginRR.Code != http.StatusOK {
 		t.Fatalf("login failed: %d", loginRR.Code)
@@ -501,7 +505,7 @@ func TestTOTP2FAAndScopedWSTicketAndHSTS(t *testing.T) {
 	loginRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
 		"X-Forwarded-Proto": "https",
 	}, map[string]string{
-		"email": "admin@nodos.local", "password": "nodos-admin-123",
+		"email": "admin@nodos.local", "password": testAdminPassword,
 	})
 	if loginRR.Code != http.StatusOK {
 		t.Fatalf("login failed: %d", loginRR.Code)
@@ -541,7 +545,7 @@ func TestTOTP2FAAndScopedWSTicketAndHSTS(t *testing.T) {
 
 	// 2. Password login now returns requires_totp + scoped challenge_token
 	step1RR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
-		"email": "admin@nodos.local", "password": "nodos-admin-123",
+		"email": "admin@nodos.local", "password": testAdminPassword,
 	})
 	if step1RR.Code != http.StatusOK {
 		t.Fatalf("step1 login failed: %d", step1RR.Code)
@@ -594,7 +598,7 @@ func TestTOTP2FAAndScopedWSTicketAndHSTS(t *testing.T) {
 
 	// 4. Disable TOTP
 	disableRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/totp/disable", step2Res.Token, nil, map[string]string{
-		"password": "nodos-admin-123",
+		"password": testAdminPassword,
 		"otp":      code,
 	})
 	if disableRR.Code != http.StatusOK {
@@ -734,7 +738,7 @@ func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
 	opTok, _ := tm.SignToken("u-op", "op@nodos.local", "Operator", "operator", time.Hour)
 	// Operator cannot call process_stop_permanent
 	opRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+node.ID+"/command", opTok, nil, map[string]any{
-		"action": "process_stop_permanent", "target": "1234", "args": map[string]string{"password": "nodos-admin-123"},
+		"action": "process_stop_permanent", "target": "1234", "args": map[string]string{"password": testAdminPassword},
 	})
 	if opRR.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for operator, got %d", opRR.Code)
@@ -742,7 +746,7 @@ func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
 
 	// Sign in real seeded owner so UserID exists in DB
 	loginRR := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
-		"email": "admin@nodos.local", "password": "nodos-admin-123",
+		"email": "admin@nodos.local", "password": testAdminPassword,
 	})
 	var loginRes struct {
 		Token string `json:"token"`
@@ -759,7 +763,7 @@ func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
 
 	// PID 1 -> 400
 	pid1RR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+node.ID+"/command", loginRes.Token, nil, map[string]any{
-		"action": "process_stop_permanent", "target": "1", "args": map[string]string{"password": "nodos-admin-123"},
+		"action": "process_stop_permanent", "target": "1", "args": map[string]string{"password": testAdminPassword},
 	})
 	if pid1RR.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on PID 1, got %d", pid1RR.Code)
@@ -767,7 +771,7 @@ func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
 
 	// Valid owner password passes gate (returns 503 because test node agent is not connected via WS) and must scrub password from audit logs
 	okGateRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+node.ID+"/command", loginRes.Token, nil, map[string]any{
-		"action": "process_stop_permanent", "target": "4321", "args": map[string]string{"password": "nodos-admin-123"},
+		"action": "process_stop_permanent", "target": "4321", "args": map[string]string{"password": testAdminPassword},
 	})
 	if okGateRR.Code == http.StatusUnauthorized || okGateRR.Code == http.StatusForbidden || okGateRR.Code == http.StatusBadRequest {
 		t.Fatalf("expected valid password to pass auth/validation gate, got %d (%s)", okGateRR.Code, okGateRR.Body.String())
@@ -778,7 +782,7 @@ func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
 		t.Fatalf("list audit logs: %v", err)
 	}
 	for _, entry := range logs {
-		if strings.Contains(entry.Details, "nodos-admin-123") {
+		if strings.Contains(entry.Details, testAdminPassword) {
 			t.Fatalf("audit log must never contain plaintext password: %+v", entry)
 		}
 	}

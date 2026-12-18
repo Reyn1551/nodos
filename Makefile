@@ -1,18 +1,18 @@
-GOROOT ?= /home/reynboo/go
-GOPATH ?= /home/reynboo/gopath
-GOENV = GOROOT=$(GOROOT) GOPATH=$(GOPATH) PATH="$(GOROOT)/bin:$(PATH)"
-
-.PHONY: web build test run-server clean docker-build docker-up docker-down
+.PHONY: web build test vet run-server clean docker-build docker-up docker-down
 
 web:
 	cd web && npm install && npm run build
 
 build: web
-	$(GOENV) go build -o bin/nodos-server ./cmd/nodos-server
-	$(GOENV) go build -o bin/nodos-agent ./cmd/nodos-agent
+	go build -o bin/nodos-server ./cmd/nodos-server
+	go build -o bin/nodos-agent ./cmd/nodos-agent
 
 test:
-	$(GOENV) go test -v ./...
+	go test ./...
+
+vet:
+	go vet ./...
+	GOOS=linux go vet ./...
 
 run-server: build
 	./bin/nodos-server --addr :8080 --data-dir ./data

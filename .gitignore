@@ -1,8 +1,9 @@
 # Build outputs and runtime state
-bin/
-data/
-dist/
-web/dist/
+/bin/
+/data/
+/dist/
+web/dist/*
+!web/dist/.gitkeep
 web/node_modules/
 web/tsconfig.tsbuildinfo
 

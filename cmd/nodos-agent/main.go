@@ -12,7 +12,7 @@ import (
 	"github.com/reynboo/nodos/agent/client"
 )
 
-const agentVersion = "1.0.0"
+const agentVersion = "1.1.0"
 
 func main() {
 	serverURL := flag.String("server", "http://127.0.0.1:8080", "Control plane base URL")

@@ -322,7 +322,10 @@ func (h *Hub) BroadcastLive(eventType string, data any) {
 }
 
 func allowedWSOriginPatterns(r *http.Request) []string {
-	patterns := []string{"localhost:*", "127.0.0.1:*"}
+	patterns := []string{}
+	if isLoopbackRequest(r.Host) {
+		patterns = append(patterns, "localhost:*", "127.0.0.1:*")
+	}
 	if r.Host != "" {
 		patterns = append(patterns, r.Host)
 	}
@@ -340,4 +343,13 @@ func allowedWSOriginPatterns(r *http.Request) []string {
 		}
 	}
 	return patterns
+}
+
+func isLoopbackRequest(hostport string) bool {
+	u, err := url.Parse("http://" + hostport)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }

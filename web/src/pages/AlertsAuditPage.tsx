@@ -4,6 +4,9 @@ import { AlertRule, AuditLog, Incident, MaintenanceWindow } from '../types'
 import { apiFetch, timeAgo } from '../lib/api'
 import { StatusBadge } from '../components/Charts'
 
+const fieldCls =
+  'mt-1 min-h-11 w-full rounded-[12px] border border-hairline bg-canvas px-3 text-sm text-ink-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion'
+
 export function AlertsAuditPage() {
   const [tab, setTab] = useState<'rules' | 'maintenance' | 'audit'>('rules')
   const [rules, setRules] = useState<AlertRule[]>([])
@@ -15,8 +18,11 @@ export function AlertsAuditPage() {
   const [rName, setRName] = useState('')
   const [rMetric, setRMetric] = useState('cpu_pct')
   const [rThreshold, setRThreshold] = useState('85')
-  const [rChanType, setRChanType] = useState('discord')
+  const [rChanType, setRChanType] = useState('default')
   const [rChanTarget, setRChanTarget] = useState('')
+  const [metricTypes, setMetricTypes] = useState<Record<string, string>>({ cpu_pct: 'CPU usage percent' })
+  const [creating, setCreating] = useState(false)
+  const metricKeys = Object.keys(metricTypes).sort()
 
   // Maintenance form
   const [mName, setMName] = useState('')
@@ -25,12 +31,13 @@ export function AlertsAuditPage() {
 
   const loadAll = async () => {
     const [rRes, iRes, mRes, aRes] = await Promise.all([
-      apiFetch<{ items: AlertRule[] }>('/api/v1/alerts/rules'),
+      apiFetch<{ items: AlertRule[]; metric_types?: Record<string, string> }>('/api/v1/alerts/rules'),
       apiFetch<{ items: Incident[] }>('/api/v1/incidents?status=all'),
       apiFetch<{ items: MaintenanceWindow[] }>('/api/v1/maintenance'),
       apiFetch<{ items: AuditLog[] }>('/api/v1/audit-logs?limit=80'),
     ])
     setRules(rRes.items || [])
+    if (rRes.metric_types && Object.keys(rRes.metric_types).length) setMetricTypes(rRes.metric_types)
     setIncidents(iRes.items || [])
     setWindows(mRes.items || [])
     setAudits(aRes.items || [])
@@ -43,15 +50,22 @@ export function AlertsAuditPage() {
   const createRule = async (e: React.FormEvent) => {
     e.preventDefault()
     setAlertErr('')
+    const threshold = parseFloat(rThreshold)
+    if (Number.isNaN(threshold)) {
+      setAlertErr('Threshold must be a number')
+      return
+    }
+    setCreating(true)
     try {
+      const useDefault = rChanType === 'default'
       await apiFetch('/api/v1/alerts/rules', {
         method: 'POST',
         body: JSON.stringify({
           name: rName,
           metric_type: rMetric,
-          threshold: parseFloat(rThreshold) || 85,
-          channel_type: rChanType,
-          channel_target: rChanTarget,
+          threshold,
+          channel_type: useDefault ? '' : rChanType,
+          channel_target: useDefault ? '' : rChanTarget,
         }),
       })
       setRName('')
@@ -59,6 +73,8 @@ export function AlertsAuditPage() {
       await loadAll()
     } catch (err: any) {
       setAlertErr(err?.message || 'Failed to create alert rule')
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -118,7 +134,7 @@ export function AlertsAuditPage() {
             <button
               key={k}
               onClick={() => setTab(k)}
-              className={`rounded-full px-4 py-1.5 transition ${
+              className={`min-h-11 rounded-full px-4 transition ${
                 tab === k
                   ? 'bg-canvas font-semibold text-ink-primary shadow-xs'
                   : 'text-ink-secondary hover:text-ink-primary'
@@ -134,52 +150,72 @@ export function AlertsAuditPage() {
         <div className="space-y-5">
           <form
             onSubmit={createRule}
-            className="grid gap-3 rounded-[24px] border border-hairline bg-surface-outer p-5 sm:grid-cols-6"
+            className="grid gap-3 rounded-[24px] border border-hairline bg-surface-outer p-5 md:grid-cols-2 xl:grid-cols-6"
           >
-            <input
-              required
-              value={rName}
-              onChange={(e) => setRName(e.target.value)}
-              placeholder="Rule Name"
-              className="rounded-[14px] bg-canvas px-3.5 py-2 text-xs sm:col-span-2"
-            />
-            <select
-              value={rMetric}
-              onChange={(e) => setRMetric(e.target.value)}
-              className="rounded-[14px] bg-canvas px-3 py-2 text-xs"
-            >
-              <option value="cpu_pct">CPU % &gt;=</option>
-              <option value="disk_pct">Disk % &gt;=</option>
-              <option value="node_offline">Node Offline</option>
-              <option value="endpoint_down">Endpoint Down</option>
-            </select>
-            <input
-              value={rThreshold}
-              onChange={(e) => setRThreshold(e.target.value)}
-              placeholder="Threshold"
-              className="rounded-[14px] bg-canvas px-3 py-2 font-mono text-xs"
-            />
-            <select
-              value={rChanType}
-              onChange={(e) => setRChanType(e.target.value)}
-              className="rounded-[14px] bg-canvas px-3 py-2 text-xs"
-            >
-              <option value="discord">Discord Webhook</option>
-              <option value="telegram">Telegram (token|chatId)</option>
-              <option value="webhook">HTTP Webhook</option>
-            </select>
-            <div className="flex gap-2">
+            <div className="xl:col-span-2">
+              <label htmlFor="rule-name" className="text-xs font-medium text-ink-secondary">Rule name</label>
               <input
-                value={rChanTarget}
-                onChange={(e) => setRChanTarget(e.target.value)}
-                placeholder="Webhook URL"
-                className="min-w-0 flex-1 rounded-[14px] bg-canvas px-3 py-2 text-xs"
+                id="rule-name"
+                required
+                value={rName}
+                onChange={(e) => setRName(e.target.value)}
+                placeholder="e.g. Shop disk almost full"
+                className={fieldCls}
               />
+            </div>
+            <div className="xl:col-span-2">
+              <label htmlFor="rule-metric" className="text-xs font-medium text-ink-secondary">Watch</label>
+              <select id="rule-metric" value={rMetric} onChange={(e) => setRMetric(e.target.value)} className={fieldCls}>
+                {metricKeys.map((k) => (
+                  <option key={k} value={k}>
+                    {k}: {metricTypes[k]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="rule-threshold" className="text-xs font-medium text-ink-secondary">Threshold</label>
+              <input
+                id="rule-threshold"
+                inputMode="decimal"
+                value={rThreshold}
+                onChange={(e) => setRThreshold(e.target.value)}
+                className={`${fieldCls} font-mono`}
+              />
+            </div>
+            <div>
+              <label htmlFor="rule-chan" className="text-xs font-medium text-ink-secondary">Send to</label>
+              <select id="rule-chan" value={rChanType} onChange={(e) => setRChanType(e.target.value)} className={fieldCls}>
+                <option value="default">Default channel (Settings)</option>
+                <option value="discord">Discord webhook</option>
+                <option value="slack">Slack webhook</option>
+                <option value="telegram">Telegram (token|chat id)</option>
+                <option value="webhook">HTTP webhook</option>
+              </select>
+            </div>
+            {rChanType !== 'default' && (
+              <div className="md:col-span-2 xl:col-span-4">
+                <label htmlFor="rule-target" className="text-xs font-medium text-ink-secondary">
+                  {rChanType === 'telegram' ? 'Bot token | chat id' : 'Webhook URL'}
+                </label>
+                <input
+                  id="rule-target"
+                  required
+                  value={rChanTarget}
+                  onChange={(e) => setRChanTarget(e.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className={`${fieldCls} font-mono`}
+                />
+              </div>
+            )}
+            <div className="flex items-end">
               <button
                 type="submit"
-                className="rounded-[14px] bg-vermilion px-4 py-2 text-xs font-semibold text-white"
+                disabled={creating}
+                className="min-h-11 w-full rounded-[12px] bg-vermilion px-4 text-sm font-semibold text-white transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
               >
-                Add
+                {creating ? 'Adding' : 'Add rule'}
               </button>
             </div>
           </form>
@@ -198,12 +234,13 @@ export function AlertsAuditPage() {
                     <div>
                       <div className="font-semibold">{r.name}</div>
                       <div className="font-mono text-[11px] text-ink-micro">
-                        {r.metric_type} &gt;= {r.threshold} · {r.channel_type}
+                        {r.metric_type} &gt;= {r.threshold} ·{' '}
+                        {r.uses_default_channel ? 'default channel' : `${r.channel_type} ${r.channel_target_hint || ''}`}
                       </div>
                     </div>
                     <button
                       onClick={() => toggleRule(r)}
-                      className={`rounded-full px-3 py-1 font-semibold ${
+                      className={`min-h-11 rounded-full px-3 font-semibold ${
                         r.enabled ? 'bg-emerald/15 text-[#1b7a46]' : 'bg-surface-tile text-ink-micro'
                       }`}
                     >

@@ -108,6 +108,16 @@ type HeartbeatPayload struct {
 	SystemdStatus string   `json:"systemd_status"`
 }
 
+// UpdateStatus summarizes pending OS package updates discovered by nodos-agent.
+type UpdateStatus struct {
+	Manager         string    `json:"manager"` // apt | dnf | yum | unknown
+	PendingTotal    int       `json:"pending_total"`
+	PendingSecurity int       `json:"pending_security"`
+	RebootRequired  bool      `json:"reboot_required"`
+	CheckedAt       time.Time `json:"checked_at"`
+	Error           string    `json:"error,omitempty"`
+}
+
 // MetricsBatchPayload carries host, container, systemd, and cron snapshots.
 type MetricsBatchPayload struct {
 	Host       HostMetrics     `json:"host"`
@@ -115,6 +125,7 @@ type MetricsBatchPayload struct {
 	Containers []ContainerInfo `json:"containers"`
 	Systemd    []SystemdUnit   `json:"systemd"`
 	CronJobs   []CronJob       `json:"cron_jobs"`
+	Updates    *UpdateStatus   `json:"updates,omitempty"`
 }
 
 // CommandRequest is dispatched from the control plane to an agent over WebSocket.

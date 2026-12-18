@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Database, Download, RotateCcw, Play, Plus, Activity, Trash2 } from 'lucide-react'
+import { Database, Download, Play, Plus, Activity, Trash2 } from 'lucide-react'
 import { DBBackup, DatabaseRecord, Project, VPSNode } from '../types'
+import { BackupRow } from '../components/BackupRow'
 import { apiFetch, formatBytes, timeAgo } from '../lib/api'
 import { StatusBadge } from '../components/Charts'
 import { ConfirmModal } from '../components/ConfirmModal'
@@ -25,6 +26,10 @@ export function DatabasesPage({
   const [sqlText, setSqlText] = useState('SELECT table_name FROM information_schema.tables LIMIT 20;')
   const [sqlResult, setSqlResult] = useState('')
   const [restoreTarget, setRestoreTarget] = useState<DBBackup | null>(null)
+  const [backingUp, setBackingUp] = useState(false)
+  const [cronInput, setCronInput] = useState('')
+  const [savingCron, setSavingCron] = useState(false)
+  const [nextRun, setNextRun] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<DatabaseRecord | null>(null)
   const [msg, setMsg] = useState('')
   const [dbErr, setDbErr] = useState('')
@@ -60,6 +65,10 @@ export function DatabasesPage({
 
   const selectedDB = filteredDBs.find((d) => d.id === selectedId) || null
 
+  useEffect(() => {
+    setCronInput(selectedDB?.backup_cron || '')
+  }, [selectedDB?.id, selectedDB?.backup_cron])
+
   const loadBackups = async (id: string) => {
     if (!id) return
     const res = await apiFetch<{ items: DBBackup[] }>(`/api/v1/databases/${id}/backups`)
@@ -68,6 +77,7 @@ export function DatabasesPage({
 
   useEffect(() => {
     if (selectedId) loadBackups(selectedId).catch(() => {})
+    setNextRun('')
   }, [selectedId])
 
   const handleDiscoverDatabases = async () => {
@@ -170,6 +180,7 @@ export function DatabasesPage({
     if (!selectedDB) return
     setDbErr('')
     setMsg('')
+    setBackingUp(true)
     try {
       const res = await apiFetch<{ backup?: DBBackup }>(
         `/api/v1/databases/${selectedDB.id}/backups`,
@@ -178,12 +189,35 @@ export function DatabasesPage({
       if (res.backup?.status === 'failed') {
         setDbErr(res.backup.error_msg || 'Backup snapshot failed.')
       } else {
-        setMsg('Encrypted backup created and verified.')
+        setMsg('Backup created and verified.')
       }
-      await loadBackups(selectedDB.id)
       onRefresh()
     } catch (err: any) {
-      setDbErr('Backup error: ' + err.message)
+      setDbErr('Backup failed: ' + err.message)
+    } finally {
+      setBackingUp(false)
+      await loadBackups(selectedDB.id).catch(() => {})
+    }
+  }
+
+  const saveSchedule = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedDB) return
+    setDbErr('')
+    setMsg('')
+    setSavingCron(true)
+    try {
+      const res = await apiFetch<{ next_run?: string }>(`/api/v1/databases/${selectedDB.id}/schedule`, {
+        method: 'PATCH',
+        body: JSON.stringify({ backup_cron: cronInput.trim() }),
+      })
+      setNextRun(res.next_run || '')
+      setMsg(cronInput.trim() ? 'Backup schedule saved.' : 'Automatic backups turned off.')
+      onRefresh()
+    } catch (err: any) {
+      setDbErr('Schedule not saved: ' + err.message)
+    } finally {
+      setSavingCron(false)
     }
   }
 
@@ -399,7 +433,7 @@ export function DatabasesPage({
               <div className="flex rounded-full bg-surface-tile p-1 text-xs font-medium">
                 <button
                   onClick={() => setTab('backups')}
-                  className={`rounded-full px-3.5 py-1.5 ${
+                  className={`min-h-11 rounded-full px-3.5 ${
                     tab === 'backups'
                       ? 'bg-canvas font-semibold text-ink-primary shadow-xs'
                       : 'text-ink-secondary'
@@ -409,7 +443,7 @@ export function DatabasesPage({
                 </button>
                 <button
                   onClick={() => setTab('query')}
-                  className={`rounded-full px-3.5 py-1.5 ${
+                  className={`min-h-11 rounded-full px-3.5 ${
                     tab === 'query'
                       ? 'bg-canvas font-semibold text-ink-primary shadow-xs'
                       : 'text-ink-secondary'
@@ -423,12 +457,42 @@ export function DatabasesPage({
 
           {tab === 'backups' ? (
             <div className="mt-5 space-y-4">
-              <div className="flex justify-end">
+              <div className="flex flex-wrap items-end justify-between gap-3 rounded-[20px] bg-canvas p-4">
+                <form onSubmit={saveSchedule} className="flex min-w-0 flex-1 flex-wrap items-end gap-2">
+                  <div className="min-w-[220px] flex-1">
+                    <label htmlFor="db-cron" className="text-xs font-medium text-ink-secondary">
+                      Automatic backup schedule (cron, server time, empty = off)
+                    </label>
+                    <input
+                      id="db-cron"
+                      value={cronInput}
+                      onChange={(e) => setCronInput(e.target.value)}
+                      placeholder="0 3 * * *"
+                      list="cron-presets"
+                      className="mt-1 min-h-11 w-full rounded-[12px] border border-hairline bg-surface-tile px-3 font-mono text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
+                    />
+                    <datalist id="cron-presets">
+                      <option value="0 3 * * *">Every day at 03:00</option>
+                      <option value="0 */6 * * *">Every 6 hours</option>
+                      <option value="0 * * * *">Every hour</option>
+                      <option value="0 3 * * 0">Every Sunday at 03:00</option>
+                    </datalist>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingCron || cronInput.trim() === (selectedDB.backup_cron || '')}
+                    className="min-h-11 rounded-[12px] border border-hairline bg-canvas px-4 text-sm font-medium text-ink-primary transition hover:bg-surface-outer disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
+                  >
+                    {savingCron ? 'Saving' : 'Save schedule'}
+                  </button>
+                  {nextRun && <p className="w-full text-xs text-ink-secondary">Next run: {new Date(nextRun).toLocaleString()}</p>}
+                </form>
                 <button
                   onClick={triggerBackup}
-                  className="inline-flex items-center gap-1.5 rounded-[14px] bg-vermilion px-4 py-2 text-xs font-semibold text-white transition hover:brightness-110"
+                  disabled={backingUp}
+                  className="inline-flex min-h-11 items-center gap-1.5 rounded-[12px] bg-vermilion px-4 text-sm font-semibold text-white transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
                 >
-                  <Download className="h-3.5 w-3.5" /> Run Encrypted Backup Now
+                  <Download className="h-4 w-4" aria-hidden="true" /> {backingUp ? 'Backing up' : 'Back up now'}
                 </button>
               </div>
 
@@ -438,29 +502,7 @@ export function DatabasesPage({
                 ) : (
                   <div className="space-y-2">
                     {backups.map((b) => (
-                      <div
-                        key={b.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-surface-outer px-4 py-3 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <StatusBadge status={b.status} />
-                            <span className="truncate font-mono font-medium">{b.file_path || b.id}</span>
-                          </div>
-                          <div className="mt-1 truncate font-mono text-[11px] text-ink-micro">
-                            {formatBytes(b.size_bytes)} · SHA-256: {b.checksum_sha256 || 'pending'} · {timeAgo(b.created_at)}
-                            {b.error_msg ? ` · ${b.error_msg}` : ''}
-                          </div>
-                        </div>
-                        {b.status === 'completed' && b.file_path && (
-                          <button
-                            onClick={() => setRestoreTarget(b)}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-[10px] bg-canvas px-3 py-1.5 font-semibold text-vermilion hover:bg-vermilion hover:text-white"
-                          >
-                            <RotateCcw className="h-3 w-3" /> Rollback
-                          </button>
-                        )}
-                      </div>
+                      <BackupRow key={b.id} backup={b} onRestore={() => setRestoreTarget(b)} />
                     ))}
                   </div>
                 )}
@@ -592,7 +634,7 @@ export function DatabasesPage({
       <ConfirmModal
         open={!!restoreTarget}
         title="Rollback Database Snapshot"
-        description={`This overwrites data in "${selectedDB?.db_name}" using backup ${restoreTarget?.file_path}.`}
+        description={`This overwrites data in "${selectedDB?.db_name}" using backup ${restoreTarget?.file_path}. Nodos first takes a fresh backup of the current data, so you can undo this restore.`}
         confirmWord={selectedDB?.db_name}
         confirmLabel="Confirm Rollback"
         onCancel={() => setRestoreTarget(null)}
@@ -602,18 +644,19 @@ export function DatabasesPage({
               const res = await apiFetch<{ error?: string }>(`/api/v1/databases/${selectedDB.id}/restore`, {
                 method: 'POST',
                 body: JSON.stringify({
-                  backup_path: restoreTarget.file_path,
+                  backup_id: restoreTarget.id,
                   confirm_name: selectedDB.db_name,
                 }),
               })
               if (res.error) {
                 setDbErr(res.error)
               } else {
-                setMsg('Rollback completed successfully.')
+                setMsg('Restore completed. A safety copy of the previous data is in the backup list.')
               }
             } catch (err: any) {
-              setDbErr('Restore error: ' + (err?.message || 'Failed to restore snapshot'))
+              setDbErr('Restore failed: ' + (err?.message || 'unknown error'))
             }
+            await loadBackups(selectedDB.id).catch(() => {})
           }
           setRestoreTarget(null)
         }}

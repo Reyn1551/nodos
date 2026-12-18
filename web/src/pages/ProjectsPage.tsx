@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import {
   FolderGit2,
   KeyRound,
-  Rocket,
   Eye,
   EyeOff,
   Plus,
@@ -40,6 +39,8 @@ import { apiFetch, formatBytes, timeAgo } from '../lib/api'
 import { StatusBadge } from '../components/Charts'
 import { TerminalPanel } from '../components/TerminalPanel'
 import { ConfirmModal } from '../components/ConfirmModal'
+import { DeployPanel } from '../components/projects/DeployPanel'
+import { BackupRow } from '../components/BackupRow'
 
 interface ProjectsPageProps {
   projects: Project[]
@@ -104,10 +105,6 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   // Secret form
   const [secKey, setSecKey] = useState('')
   const [secVal, setSecVal] = useState('')
-
-  // Deploy form
-  const [commitInput, setCommitInput] = useState('')
-  const [deployLog, setDeployLog] = useState('')
 
   // Manifest sync
   const [manifestText, setManifestText] = useState('')
@@ -376,7 +373,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
         {
           method: 'POST',
           body: JSON.stringify({
-            backup_path: restoreTarget.backup.file_path,
+            backup_id: restoreTarget.backup.id,
             confirm_name: restoreTarget.db.db_name,
           }),
         }
@@ -438,28 +435,6 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
       onRefresh()
     } catch (err: any) {
       setActionErr(err?.message || 'Failed to delete project')
-    }
-  }
-
-  const handleDeploy = async (rollbackCommit?: string) => {
-    if (!detail) return
-    setActionErr('')
-    try {
-      const res = await apiFetch<{ deployment: Deployment }>(
-        `/api/v1/projects/${detail.project.id}/deploy`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            commit_sha: rollbackCommit || commitInput || undefined,
-            rollback: !!rollbackCommit,
-          }),
-        }
-      )
-      setDeployLog(res.deployment.build_log)
-      await loadDetail(detail.project.id)
-      onRefresh()
-    } catch (err: any) {
-      setActionErr(err?.message || 'Deployment failed')
     }
   }
 
@@ -1142,32 +1117,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                                   </p>
                                 ) : (
                                   snapshots.map((b) => (
-                                    <div
-                                      key={b.id}
-                                      className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] bg-canvas px-3 py-2"
-                                    >
-                                      <div className="min-w-0">
-                                        <div className="flex items-center gap-2">
-                                          <StatusBadge status={b.status} />
-                                          <span className="truncate font-mono font-medium text-ink-primary">
-                                            {b.file_path || b.id}
-                                          </span>
-                                        </div>
-                                        <div className="mt-0.5 truncate font-mono text-[11px] text-ink-micro">
-                                          {formatBytes(b.size_bytes)} · SHA-256: {b.checksum_sha256 ? b.checksum_sha256.slice(0, 16) + '...' : 'pending'} · {timeAgo(b.created_at)}
-                                          {b.error_msg ? ` · ${b.error_msg}` : ''}
-                                        </div>
-                                      </div>
-                                      {b.status === 'completed' && b.file_path && (
-                                        <button
-                                          type="button"
-                                          onClick={() => setRestoreTarget({ db, backup: b })}
-                                          className="inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-vermilion/30 bg-vermilion/10 px-3 py-1 font-semibold text-vermilion hover:bg-vermilion hover:text-white"
-                                        >
-                                          <RotateCcw className="h-3 w-3" /> Rollback
-                                        </button>
-                                      )}
-                                    </div>
+                                    <BackupRow key={b.id} backup={b} onRestore={() => setRestoreTarget({ db, backup: b })} />
                                   ))
                                 )}
                               </div>
@@ -1357,54 +1307,14 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
           )}
 
           {tab === 'deploy' && (
-            <div className="mt-6 space-y-5">
-              <div className="flex flex-wrap items-center gap-3 rounded-[24px] bg-canvas p-5">
-                <input
-                  value={commitInput}
-                  onChange={(e) => setCommitInput(e.target.value)}
-                  placeholder="Optional commit SHA or tag (leave empty for HEAD)"
-                  className="flex-1 rounded-[14px] bg-surface-tile px-4 py-2.5 font-mono text-xs focus:outline-2 focus:outline-vermilion"
-                />
-                <button
-                  onClick={() => handleDeploy()}
-                  className="inline-flex items-center gap-1.5 rounded-[14px] bg-vermilion px-5 py-2.5 text-xs font-semibold text-white"
-                >
-                  <Rocket className="h-3.5 w-3.5" /> Trigger Deploy
-                </button>
-              </div>
-
-              {deployLog && <TerminalPanel title="Latest Deploy Output" output={deployLog} />}
-
-              <div className="overflow-x-auto rounded-[24px] bg-canvas p-4 sm:p-5">
-                <h3 className="text-sm font-semibold">Deployment History</h3>
-                <div className="mt-3 space-y-2">
-                  {detail.deployments.length === 0 ? (
-                    <p className="text-xs text-ink-secondary">No deployments recorded yet.</p>
-                  ) : (
-                    detail.deployments.map((d) => (
-                      <div
-                        key={d.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-surface-outer px-4 py-3 text-xs"
-                      >
-                        <div className="flex items-center gap-3">
-                          <StatusBadge status={d.status} />
-                          <span className="font-mono font-semibold">{d.commit_sha}</span>
-                          <span className="text-ink-micro">
-                            by {d.triggered_by} · {timeAgo(d.created_at)}
-                          </span>
-                        </div>
-                        <button
-                          onClick={() => handleDeploy(d.commit_sha)}
-                          className="inline-flex items-center gap-1 rounded-[10px] border border-hairline bg-canvas px-3 py-1 font-medium text-ink-primary hover:bg-surface-tile"
-                        >
-                          <RotateCcw className="h-3 w-3" /> Rollback to this
-                        </button>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
+            <DeployPanel
+              project={detail.project}
+              deployments={detail.deployments}
+              onChanged={() => {
+                void loadDetail(detail.project.id)
+                onRefresh()
+              }}
+            />
           )}
 
           {tab === 'secrets' && (
@@ -1597,7 +1507,7 @@ app.use(createNodosMiddleware({
       <ConfirmModal
         open={!!restoreTarget}
         title="Rollback Database Snapshot"
-        description={`This restores database "${restoreTarget?.db.db_name}" on ${restoreTarget?.db.name} using snapshot ${restoreTarget?.backup.file_path}.`}
+        description={`This restores database "${restoreTarget?.db.db_name}" on ${restoreTarget?.db.name} using snapshot ${restoreTarget?.backup.file_path}. Nodos first takes a fresh backup of the current data, so you can undo this restore.`}
         confirmWord={restoreTarget?.db.db_name}
         confirmLabel="Confirm Rollback"
         onCancel={() => setRestoreTarget(null)}

@@ -15,7 +15,6 @@ import (
 	"github.com/reynboo/nodos/internal/auth"
 	"github.com/reynboo/nodos/internal/crypto"
 	"github.com/reynboo/nodos/internal/hub"
-	"github.com/reynboo/nodos/internal/monitor"
 	"github.com/reynboo/nodos/internal/store"
 	"github.com/reynboo/nodos/web"
 )
@@ -59,11 +58,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go monitor.StartSyntheticChecker(ctx, st, log)
-	go monitor.StartAlertEvaluator(ctx, st, h, log)
-	go monitor.StartRetentionWorker(ctx, st, log)
+	if st.SeedWarning != "" {
+		log.Warn(st.SeedWarning)
+	}
+	if st.InitialAdminPasswordFile != "" {
+		log.Warn("created the owner account with a generated password; read it from this file, log in, then change it in Account Security",
+			"file", st.InitialAdminPasswordFile)
+	}
 
 	srv := api.NewServer(st, h, vault, tm, log, distFS)
+	srv.Start(ctx)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Router(),

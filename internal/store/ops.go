@@ -34,8 +34,11 @@ func (s *Store) CreateDatabase(ctx context.Context, vault *crypto.Vault, rec Dat
 	if rec.MaxConns == 0 {
 		rec.MaxConns = 100
 	}
-	if rec.BackupCron == "" {
+	if rec.BackupCron == "" && BackupSupported(rec.Engine) {
 		rec.BackupCron = "0 2 * * *"
+	}
+	if !BackupSupported(rec.Engine) {
+		rec.BackupCron = ""
 	}
 	encDSN := ""
 	if rawDSN != "" && vault != nil {
@@ -157,10 +160,17 @@ func (s *Store) CreateDBBackup(ctx context.Context, b DBBackup) (*DBBackup, erro
 	if b.CreatedAt.IsZero() {
 		b.CreatedAt = time.Now().UTC()
 	}
+	if b.TriggerSource == "" {
+		b.TriggerSource = "manual"
+	}
+	verified := 0
+	if b.Verified {
+		verified = 1
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO db_backups (id, database_id, status, file_path, storage_target, size_bytes, checksum_sha256, error_msg, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		b.ID, b.DatabaseID, b.Status, b.FilePath, b.StorageTarget, b.SizeBytes, b.ChecksumSHA256, b.ErrorMsg, b.CreatedAt,
+		`INSERT INTO db_backups (id, database_id, status, file_path, storage_target, size_bytes, checksum_sha256, error_msg, trigger_source, verified, verify_detail, offsite_status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		b.ID, b.DatabaseID, b.Status, b.FilePath, b.StorageTarget, b.SizeBytes, b.ChecksumSHA256, b.ErrorMsg, b.TriggerSource, verified, b.VerifyDetail, b.OffsiteStatus, b.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -171,10 +181,19 @@ func (s *Store) CreateDBBackup(ctx context.Context, b DBBackup) (*DBBackup, erro
 	return &b, nil
 }
 
+const dbBackupColumns = `id, database_id, status, file_path, storage_target, size_bytes, checksum_sha256, error_msg, trigger_source, verified, verify_detail, offsite_status, created_at`
+
+func scanDBBackup(sc interface{ Scan(dest ...any) error }) (DBBackup, error) {
+	var b DBBackup
+	var verified int
+	err := sc.Scan(&b.ID, &b.DatabaseID, &b.Status, &b.FilePath, &b.StorageTarget, &b.SizeBytes, &b.ChecksumSHA256, &b.ErrorMsg, &b.TriggerSource, &verified, &b.VerifyDetail, &b.OffsiteStatus, &b.CreatedAt)
+	b.Verified = verified == 1
+	return b, err
+}
+
 func (s *Store) ListDBBackups(ctx context.Context, databaseID string) ([]DBBackup, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, database_id, status, file_path, storage_target, size_bytes, checksum_sha256, error_msg, created_at
-		 FROM db_backups WHERE database_id = ? ORDER BY created_at DESC LIMIT 30`, databaseID,
+		`SELECT `+dbBackupColumns+` FROM db_backups WHERE database_id = ? ORDER BY created_at DESC LIMIT 30`, databaseID,
 	)
 	if err != nil {
 		return nil, err
@@ -182,13 +201,55 @@ func (s *Store) ListDBBackups(ctx context.Context, databaseID string) ([]DBBacku
 	defer rows.Close()
 	out := make([]DBBackup, 0)
 	for rows.Next() {
-		var b DBBackup
-		if err := rows.Scan(&b.ID, &b.DatabaseID, &b.Status, &b.FilePath, &b.StorageTarget, &b.SizeBytes, &b.ChecksumSHA256, &b.ErrorMsg, &b.CreatedAt); err != nil {
+		b, err := scanDBBackup(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+// GetDBBackup returns one backup record by ID.
+func (s *Store) GetDBBackup(ctx context.Context, id string) (*DBBackup, error) {
+	b, err := scanDBBackup(s.db.QueryRowContext(ctx, `SELECT `+dbBackupColumns+` FROM db_backups WHERE id = ?`, id))
+	if err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+// LatestDBBackups returns the most recent backup attempt per database ID.
+func (s *Store) LatestDBBackups(ctx context.Context) (map[string]DBBackup, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+dbBackupColumns+` FROM db_backups b
+		 WHERE b.created_at = (SELECT MAX(created_at) FROM db_backups x WHERE x.database_id = b.database_id)`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]DBBackup{}
+	for rows.Next() {
+		b, err := scanDBBackup(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[b.DatabaseID] = b
+	}
+	return out, rows.Err()
+}
+
+// UpdateDatabaseBackupCron changes the backup schedule of a database ("" disables scheduled backups).
+func (s *Store) UpdateDatabaseBackupCron(ctx context.Context, id, cronExpr string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE databases SET backup_cron = ? WHERE id = ?`, cronExpr, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("database not found")
+	}
+	return nil
 }
 
 func (s *Store) CreateAPIEndpoint(ctx context.Context, ep APIEndpoint) (*APIEndpoint, error) {
@@ -431,13 +492,24 @@ func (s *Store) DeleteAlertRule(ctx context.Context, id string) error {
 }
 
 func (s *Store) CreateOrGetOpenIncident(ctx context.Context, inc Incident) (*Incident, bool, error) {
-	var existingID string
+	var existing Incident
+	var resAt sql.NullTime
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id FROM incidents WHERE rule_id = ? AND target_id = ? AND status != 'resolved' LIMIT 1`,
+		`SELECT id, rule_id, target_type, target_id, target_name, severity, title, details, status, suppressed_by_node_id, ack_by, created_at, resolved_at
+		 FROM incidents WHERE rule_id = ? AND target_id = ? AND status != 'resolved' ORDER BY created_at DESC LIMIT 1`,
 		inc.RuleID, inc.TargetID,
-	).Scan(&existingID)
-	if err == nil && existingID != "" {
-		return &inc, false, nil
+	).Scan(&existing.ID, &existing.RuleID, &existing.TargetType, &existing.TargetID, &existing.TargetName, &existing.Severity, &existing.Title,
+		&existing.Details, &existing.Status, &existing.SuppressedByNode, &existing.AckBy, &existing.CreatedAt, &resAt)
+	if err == nil && existing.ID != "" {
+		// A suppressed incident whose root cause cleared becomes a real open incident.
+		if existing.Status == "suppressed" && inc.Status != "suppressed" {
+			_, _ = s.db.ExecContext(ctx,
+				`UPDATE incidents SET status = 'open', severity = ?, title = ?, details = ?, suppressed_by_node_id = '' WHERE id = ?`,
+				inc.Severity, inc.Title, inc.Details, existing.ID)
+			existing.Status, existing.Severity, existing.Title, existing.Details, existing.SuppressedByNode = "open", inc.Severity, inc.Title, inc.Details, ""
+			return &existing, true, nil
+		}
+		return &existing, false, nil
 	}
 	if inc.ID == "" {
 		inc.ID = "inc_" + uuid.NewString()[:10]
@@ -560,4 +632,42 @@ func (s *Store) CreateMaintenanceWindow(ctx context.Context, m MaintenanceWindow
 func (s *Store) DeleteMaintenanceWindow(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM maintenance_windows WHERE id = ?`, id)
 	return err
+}
+
+// UpdateAlertRuleChannel replaces the channel of an alert rule (target should already be sealed).
+func (s *Store) UpdateAlertRuleChannel(ctx context.Context, id, channelType, channelTarget string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE alert_rules SET channel_type = ?, channel_target = ? WHERE id = ?`, channelType, channelTarget, id)
+	return err
+}
+
+// BackupSupported reports whether nodos-agent can dump this engine.
+func BackupSupported(engine string) bool {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "postgres", "postgresql", "mysql", "mariadb", "redis", "sqlite":
+		return true
+	}
+	return false
+}
+
+// LastScheduledBackupAt returns, per database, the time of its most recent scheduled backup attempt.
+func (s *Store) LastScheduledBackupAt(ctx context.Context) (map[string]time.Time, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT b.database_id, b.created_at FROM db_backups b
+		 WHERE b.trigger_source = 'scheduled'
+		   AND b.created_at = (SELECT MAX(x.created_at) FROM db_backups x WHERE x.database_id = b.database_id AND x.trigger_source = 'scheduled')`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var id string
+		var t time.Time
+		if err := rows.Scan(&id, &t); err != nil {
+			return nil, err
+		}
+		out[id] = t
+	}
+	return out, rows.Err()
 }

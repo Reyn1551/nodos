@@ -30,6 +30,7 @@ type VPSNode struct {
 	Processes     []protocol.ProcessInfo `json:"processes,omitempty"`
 	SystemdUnits  []protocol.SystemdUnit `json:"systemd_units,omitempty"`
 	CronJobs      []protocol.CronJob     `json:"cron_jobs,omitempty"`
+	Updates       *protocol.UpdateStatus `json:"updates,omitempty"`
 	ContainersCnt int                    `json:"containers_count"`
 	LastSeenAt    *time.Time             `json:"last_seen_at,omitempty"`
 	CreatedAt     time.Time              `json:"created_at"`
@@ -132,20 +133,26 @@ type DBBackup struct {
 	SizeBytes      int64     `json:"size_bytes"`
 	ChecksumSHA256 string    `json:"checksum_sha256"`
 	ErrorMsg       string    `json:"error_msg,omitempty"`
+	TriggerSource  string    `json:"trigger_source"` // manual | scheduled | pre-restore
+	Verified       bool      `json:"verified"`
+	VerifyDetail   string    `json:"verify_detail,omitempty"`
+	OffsiteStatus  string    `json:"offsite_status,omitempty"` // "" (not configured) | uploaded | failed: ...
 	CreatedAt      time.Time `json:"created_at"`
 }
 
 type Deployment struct {
-	ID          string     `json:"id"`
-	ProjectID   string     `json:"project_id"`
-	Environment string     `json:"environment"`
-	CommitSHA   string     `json:"commit_sha"`
-	Branch      string     `json:"branch"`
-	Status      string     `json:"status"`
-	TriggeredBy string     `json:"triggered_by"`
-	BuildLog    string     `json:"build_log"`
-	CreatedAt   time.Time  `json:"created_at"`
-	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	ID             string     `json:"id"`
+	ProjectID      string     `json:"project_id"`
+	Environment    string     `json:"environment"`
+	Kind           string     `json:"kind"` // deploy | rollback | auto-rollback
+	CommitSHA      string     `json:"commit_sha"`
+	PreviousCommit string     `json:"previous_commit,omitempty"`
+	Branch         string     `json:"branch"`
+	Status         string     `json:"status"` // running | succeeded | failed | rolled_back`
+	TriggeredBy    string     `json:"triggered_by"`
+	BuildLog       string     `json:"build_log"`
+	CreatedAt      time.Time  `json:"created_at"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 }
 
 type SecretEntry struct {
@@ -218,19 +225,19 @@ type AlertRule struct {
 }
 
 type Incident struct {
-	ID                string     `json:"id"`
-	RuleID            string     `json:"rule_id"`
-	TargetType        string     `json:"target_type"`
-	TargetID          string     `json:"target_id"`
-	TargetName        string     `json:"target_name"`
-	Severity          string     `json:"severity"`
-	Title             string     `json:"title"`
-	Details           string     `json:"details"`
-	Status            string     `json:"status"`
-	SuppressedByNode  string     `json:"suppressed_by_node_id,omitempty"`
-	AckBy             string     `json:"ack_by,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	ResolvedAt        *time.Time `json:"resolved_at,omitempty"`
+	ID               string     `json:"id"`
+	RuleID           string     `json:"rule_id"`
+	TargetType       string     `json:"target_type"`
+	TargetID         string     `json:"target_id"`
+	TargetName       string     `json:"target_name"`
+	Severity         string     `json:"severity"`
+	Title            string     `json:"title"`
+	Details          string     `json:"details"`
+	Status           string     `json:"status"`
+	SuppressedByNode string     `json:"suppressed_by_node_id,omitempty"`
+	AckBy            string     `json:"ack_by,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	ResolvedAt       *time.Time `json:"resolved_at,omitempty"`
 }
 
 type MaintenanceWindow struct {
@@ -257,27 +264,27 @@ type AuditLog struct {
 }
 
 type OverviewStats struct {
-	NodesTotal         int                 `json:"nodes_total"`
-	NodesOnline        int                 `json:"nodes_online"`
-	ProjectsTotal      int                 `json:"projects_total"`
-	ProjectsConnected  int                 `json:"projects_connected"`
-	ProjectsDegraded   int                 `json:"projects_degraded"`
-	ProjectsStale      int                 `json:"projects_stale"`
-	ContainersRunning  int                 `json:"containers_running"`
-	ContainersTotal    int                 `json:"containers_total"`
-	UnlinkedWorkloads  int                 `json:"unlinked_workloads"`
-	DatabasesTotal     int                 `json:"databases_total"`
-	EndpointsHealthy   int                 `json:"endpoints_healthy"`
-	EndpointsTotal     int                 `json:"endpoints_total"`
-	OpenIncidents      int                 `json:"open_incidents"`
-	AvgCPUPct          float64             `json:"avg_cpu_pct"`
-	AvgMemPct          float64             `json:"avg_mem_pct"`
-	AvgP95Ms           float64             `json:"avg_p95_ms"`
-	TotalRPM           int64               `json:"total_rpm"`
-	ErrorRatePct       float64             `json:"error_rate_pct"`
-	LatencyTrendMs     []float64           `json:"latency_trend_ms"`
-	UnlinkedContainers []ContainerRecord   `json:"unlinked_containers"`
-	RecentIncidents    []Incident          `json:"recent_incidents"`
-	NodeSummaries      []VPSNode           `json:"node_summaries"`
-	ProjectSummaries   []Project           `json:"project_summaries"`
+	NodesTotal         int               `json:"nodes_total"`
+	NodesOnline        int               `json:"nodes_online"`
+	ProjectsTotal      int               `json:"projects_total"`
+	ProjectsConnected  int               `json:"projects_connected"`
+	ProjectsDegraded   int               `json:"projects_degraded"`
+	ProjectsStale      int               `json:"projects_stale"`
+	ContainersRunning  int               `json:"containers_running"`
+	ContainersTotal    int               `json:"containers_total"`
+	UnlinkedWorkloads  int               `json:"unlinked_workloads"`
+	DatabasesTotal     int               `json:"databases_total"`
+	EndpointsHealthy   int               `json:"endpoints_healthy"`
+	EndpointsTotal     int               `json:"endpoints_total"`
+	OpenIncidents      int               `json:"open_incidents"`
+	AvgCPUPct          float64           `json:"avg_cpu_pct"`
+	AvgMemPct          float64           `json:"avg_mem_pct"`
+	AvgP95Ms           float64           `json:"avg_p95_ms"`
+	TotalRPM           int64             `json:"total_rpm"`
+	ErrorRatePct       float64           `json:"error_rate_pct"`
+	LatencyTrendMs     []float64         `json:"latency_trend_ms"`
+	UnlinkedContainers []ContainerRecord `json:"unlinked_containers"`
+	RecentIncidents    []Incident        `json:"recent_incidents"`
+	NodeSummaries      []VPSNode         `json:"node_summaries"`
+	ProjectSummaries   []Project         `json:"project_summaries"`
 }

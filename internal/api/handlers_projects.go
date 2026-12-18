@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/reynboo/nodos/internal/auth"
@@ -50,7 +49,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.ComposePath != "" {
-		cleanPath, err := security.ValidateComposePath(req.ComposePath)
+		cleanPath, err := validateRemoteComposePath(req.ComposePath)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -178,7 +177,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	if req.ComposePath != nil {
 		composePath = strings.TrimSpace(*req.ComposePath)
 		if composePath != "" {
-			cleanPath, err := security.ValidateComposePath(composePath)
+			cleanPath, err := validateRemoteComposePath(composePath)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -229,7 +228,7 @@ func (s *Server) handleSyncManifest(w http.ResponseWriter, r *http.Request) {
 	}
 	for envName, entry := range manifest.Environments {
 		if entry.ComposePath != "" {
-			cleanPath, err := security.ValidateComposePath(entry.ComposePath)
+			cleanPath, err := validateRemoteComposePath(entry.ComposePath)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid compose_path for %s: %s", envName, err.Error()))
 				return
@@ -271,108 +270,6 @@ func (s *Server) acquireDeployLock(projectID, env string) (release func(), ok bo
 		delete(s.activeDeploys, key)
 		s.deployMu.Unlock()
 	}, true
-}
-
-func (s *Server) handleDeployProject(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	p, err := s.store.GetProject(r.Context(), id)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "project not found")
-		return
-	}
-	var req struct {
-		CommitSHA string `json:"commit_sha"`
-		Branch    string `json:"branch"`
-		Rollback  bool   `json:"rollback"`
-	}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid deploy payload")
-			return
-		}
-	}
-	req.Branch = cleanLine(req.Branch)
-	req.CommitSHA = cleanLine(req.CommitSHA)
-	if len(req.Branch) > 128 || len(req.CommitSHA) > 128 {
-		writeError(w, http.StatusBadRequest, "branch or commit_sha exceeds 128 characters")
-		return
-	}
-	if req.Branch == "" {
-		req.Branch = p.Branch
-	}
-	if req.CommitSHA == "" {
-		req.CommitSHA = "head-" + time.Now().Format("150405")
-	}
-
-	release, locked := s.acquireDeployLock(p.ID, p.Environment)
-	if !locked {
-		writeError(w, http.StatusConflict, "deployment already in progress for this project environment")
-		return
-	}
-	defer release()
-
-	claims := auth.UserFromContext(r.Context())
-	actor := "system"
-	if claims != nil {
-		actor = claims.Email
-	}
-
-	now := time.Now().UTC()
-	var logBuilder strings.Builder
-	status := "succeeded"
-
-	if len(p.NodeIDs) > 0 && s.hub.IsNodeConnected(p.NodeIDs[0]) && p.ComposePath != "" {
-		cleanPath, err := security.ValidateComposePath(p.ComposePath)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		resp, cmdErr := s.hub.SendCommand(r.Context(), p.NodeIDs[0], protocol.CommandRequest{
-			Action: "deploy_run",
-			Target: cleanPath,
-			Args: map[string]string{
-				"commit_sha": req.CommitSHA,
-				"branch":     req.Branch,
-			},
-			TimeoutSec: 60,
-		})
-		if cmdErr != nil || (resp != nil && !resp.Success) {
-			status = "failed"
-			if cmdErr != nil {
-				logBuilder.WriteString(cmdErr.Error())
-			} else {
-				logBuilder.WriteString(resp.Stderr + "\n" + resp.Error)
-			}
-		} else if resp != nil {
-			logBuilder.WriteString(resp.Stdout)
-		}
-	} else {
-		actionLabel := "Deploy"
-		if req.Rollback {
-			actionLabel = "Rollback"
-		}
-		logBuilder.WriteString(fmt.Sprintf("[%s] %s triggered by %s\nTarget branch: %s (%s)\nManifest verified: %s\nCompleted release transition.\n",
-			now.Format(time.RFC3339), actionLabel, actor, req.Branch, req.CommitSHA, p.Slug))
-	}
-
-	fin := time.Now().UTC()
-	dep := store.Deployment{
-		ProjectID:   p.ID,
-		Environment: p.Environment,
-		CommitSHA:   req.CommitSHA,
-		Branch:      req.Branch,
-		Status:      status,
-		TriggeredBy: actor,
-		BuildLog:    logBuilder.String(),
-		CreatedAt:   now,
-		FinishedAt:  &fin,
-	}
-	if err := s.store.RecordDeployment(r.Context(), dep); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.audit(r, "project.deploy", "project", p.ID, fmt.Sprintf("commit=%s status=%s", req.CommitSHA, status))
-	writeJSON(w, http.StatusOK, map[string]any{"deployment": dep})
 }
 
 func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {

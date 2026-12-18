@@ -19,8 +19,22 @@ import (
 
 // Store manages persistence in SQLite with WAL mode and strict foreign keys.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	dataDir string
+
+	// InitialAdminPasswordFile is set when the first owner account was seeded with a
+	// generated password; the file holds that password (mode 0600) until it is changed.
+	InitialAdminPasswordFile string
+	// SeedWarning explains why NODOS_ADMIN_PASSWORD was not used, if it was rejected.
+	SeedWarning string
 }
+
+// LegacyDefaultAdminPassword is the password older releases shipped in .env.example.
+// It is public, so it is never accepted for a newly seeded owner account.
+const LegacyDefaultAdminPassword = "nodos-admin-123"
+
+// MinAdminPasswordLen is the minimum length accepted for NODOS_ADMIN_PASSWORD.
+const MinAdminPasswordLen = 12
 
 func Open(dbPath string) (*Store, error) {
 	if dbPath != ":memory:" {
@@ -40,6 +54,9 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	s := &Store{db: db}
+	if dbPath != ":memory:" {
+		s.dataDir = filepath.Dir(dbPath)
+	}
 	if err := s.initSchema(); err != nil {
 		return nil, err
 	}
@@ -317,6 +334,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	created_at DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at DATETIME NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_containers_node_project ON containers(node_id, project_id);
 CREATE INDEX IF NOT EXISTS idx_incidents_status_rule ON incidents(status, rule_id, target_id);
 CREATE INDEX IF NOT EXISTS idx_deployments_project_created ON deployments(project_id, created_at DESC);
@@ -326,50 +349,48 @@ CREATE INDEX IF NOT EXISTS idx_error_groups_project_seen ON error_groups(project
 	if _, err := s.db.Exec(ddl); err != nil {
 		return err
 	}
-	if err := s.ensureUserTOTPColumns(); err != nil {
+	if err := s.ensureColumns("users", []columnMigration{
+		{"totp_secret_enc", `ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`},
+		{"totp_enabled", `ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`},
+	}); err != nil {
 		return err
 	}
-	return s.ensureProjectAuditColumns()
-}
-
-func (s *Store) ensureProjectAuditColumns() error {
-	rows, err := s.db.Query(`PRAGMA table_info(projects)`)
-	if err != nil {
-		return err
-	}
-	cols := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
-			cols[name] = true
-		}
-	}
-	rows.Close()
-	migrations := []struct {
-		col string
-		sql string
-	}{
+	if err := s.ensureColumns("projects", []columnMigration{
 		{"app_url", `ALTER TABLE projects ADD COLUMN app_url TEXT NOT NULL DEFAULT ''`},
 		{"project_type", `ALTER TABLE projects ADD COLUMN project_type TEXT NOT NULL DEFAULT 'vps'`},
 		{"health_score", `ALTER TABLE projects ADD COLUMN health_score INTEGER NOT NULL DEFAULT 0`},
 		{"last_audit_json", `ALTER TABLE projects ADD COLUMN last_audit_json TEXT NOT NULL DEFAULT ''`},
 		{"last_audit_at", `ALTER TABLE projects ADD COLUMN last_audit_at DATETIME`},
+	}); err != nil {
+		return err
 	}
-	for _, m := range migrations {
-		if !cols[m.col] {
-			if _, err := s.db.Exec(m.sql); err != nil {
-				return err
-			}
-		}
+	if err := s.ensureColumns("vps_nodes", []columnMigration{
+		{"updates_json", `ALTER TABLE vps_nodes ADD COLUMN updates_json TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
 	}
-	return nil
+	if err := s.ensureColumns("db_backups", []columnMigration{
+		{"trigger_source", `ALTER TABLE db_backups ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'manual'`},
+		{"verified", `ALTER TABLE db_backups ADD COLUMN verified INTEGER NOT NULL DEFAULT 0`},
+		{"verify_detail", `ALTER TABLE db_backups ADD COLUMN verify_detail TEXT NOT NULL DEFAULT ''`},
+		{"offsite_status", `ALTER TABLE db_backups ADD COLUMN offsite_status TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	return s.ensureColumns("deployments", []columnMigration{
+		{"previous_commit", `ALTER TABLE deployments ADD COLUMN previous_commit TEXT NOT NULL DEFAULT ''`},
+		{"kind", `ALTER TABLE deployments ADD COLUMN kind TEXT NOT NULL DEFAULT 'deploy'`},
+	})
 }
 
-func (s *Store) ensureUserTOTPColumns() error {
-	rows, err := s.db.Query(`PRAGMA table_info(users)`)
+type columnMigration struct {
+	col string
+	sql string
+}
+
+// ensureColumns adds missing columns to an existing table so older databases upgrade in place.
+func (s *Store) ensureColumns(table string, migrations []columnMigration) error {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err
 	}
@@ -383,15 +404,14 @@ func (s *Store) ensureUserTOTPColumns() error {
 			cols[name] = true
 		}
 	}
-	rows.Close()
-	if !cols["totp_secret_enc"] {
-		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
+	if err := rows.Close(); err != nil {
+		return err
 	}
-	if !cols["totp_enabled"] {
-		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
+	for _, m := range migrations {
+		if !cols[m.col] {
+			if _, err := s.db.Exec(m.sql); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", table, m.col, err)
+			}
 		}
 	}
 	return nil
@@ -422,8 +442,20 @@ func (s *Store) seedDefaults() error {
 			email = "admin@nodos.local"
 		}
 		pass := strings.TrimSpace(os.Getenv("NODOS_ADMIN_PASSWORD"))
-		if pass == "" {
-			pass = "nodos-admin-123"
+		generated := false
+		switch {
+		case pass == "":
+			generated = true
+		case pass == LegacyDefaultAdminPassword || len(pass) < MinAdminPasswordLen:
+			s.SeedWarning = fmt.Sprintf("NODOS_ADMIN_PASSWORD rejected: it is the published default or shorter than %d characters", MinAdminPasswordLen)
+			generated = true
+		}
+		if generated {
+			raw, err := crypto.GenerateToken("", 12)
+			if err != nil {
+				return err
+			}
+			pass = raw
 		}
 		hash, err := auth.HashPassword(pass)
 		if err != nil {
@@ -431,10 +463,22 @@ func (s *Store) seedDefaults() error {
 		}
 		_, err = s.db.Exec(
 			`INSERT INTO users (id, email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-			uuid.NewString(), email, "Nodos Owner", hash, "owner", time.Now().UTC(),
+			uuid.NewString(), strings.ToLower(email), "Nodos Owner", hash, "owner", time.Now().UTC(),
 		)
 		if err != nil {
 			return err
+		}
+		if generated {
+			if s.dataDir == "" {
+				s.InitialAdminPasswordFile = ""
+			} else {
+				path := filepath.Join(s.dataDir, InitialAdminPasswordFileName)
+				content := fmt.Sprintf("email: %s\npassword: %s\n\nChange this password from Account Security after the first login; Nodos deletes this file when you do.\n", strings.ToLower(email), pass)
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					return fmt.Errorf("write initial admin password file: %w", err)
+				}
+				s.InitialAdminPasswordFile = path
+			}
 		}
 	}
 
@@ -458,6 +502,17 @@ func (s *Store) seedDefaults() error {
 		}
 	}
 	return nil
+}
+
+// InitialAdminPasswordFileName is created in the data directory when Nodos generates the owner password.
+const InitialAdminPasswordFileName = "initial-admin-password.txt"
+
+// RemoveInitialAdminPasswordFile deletes the generated-password file once the owner sets their own password.
+func (s *Store) RemoveInitialAdminPasswordFile() {
+	if s.dataDir == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(s.dataDir, InitialAdminPasswordFileName))
 }
 
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {

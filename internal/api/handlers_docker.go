@@ -88,7 +88,7 @@ func (s *Server) handleGetCompose(w http.ResponseWriter, r *http.Request) {
 	if composePath == "" {
 		composePath = "/srv/apps/docker-compose.yml"
 	}
-	cleanPath, err := security.ValidateComposePath(composePath)
+	cleanPath, err := validateRemoteComposePath(composePath)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -116,7 +116,7 @@ func (s *Server) handleApplyCompose(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "path and content are required")
 		return
 	}
-	cleanPath, err := security.ValidateComposePath(req.Path)
+	cleanPath, err := validateRemoteComposePath(req.Path)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

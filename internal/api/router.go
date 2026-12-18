@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -17,6 +19,8 @@ import (
 	"github.com/reynboo/nodos/internal/auth"
 	"github.com/reynboo/nodos/internal/crypto"
 	"github.com/reynboo/nodos/internal/hub"
+	"github.com/reynboo/nodos/internal/monitor"
+	"github.com/reynboo/nodos/internal/protocol"
 	"github.com/reynboo/nodos/internal/ratelimit"
 	"github.com/reynboo/nodos/internal/store"
 )
@@ -31,10 +35,28 @@ type Server struct {
 
 	deployMu      sync.Mutex
 	activeDeploys map[string]bool
+
+	backupMu      sync.Mutex
+	activeBackups map[string]bool
+
+	notifier  *monitor.Notifier
+	evaluator *monitor.Evaluator
+
+	// commander sends commands to agents; it is the hub in production and a fake in tests.
+	commander commander
+
+	baseCtx   context.Context
+	weakAdmin atomic.Bool
+}
+
+// commander is the subset of the hub used to run commands on agents.
+type commander interface {
+	SendCommand(ctx context.Context, nodeID string, req protocol.CommandRequest) (*protocol.CommandResponse, error)
+	IsNodeConnected(nodeID string) bool
 }
 
 func NewServer(st *store.Store, h *hub.Hub, v *crypto.Vault, tm *auth.TokenManager, log *slog.Logger, staticFS fs.FS) *Server {
-	return &Server{
+	s := &Server{
 		store:         st,
 		hub:           h,
 		vault:         v,
@@ -42,7 +64,12 @@ func NewServer(st *store.Store, h *hub.Hub, v *crypto.Vault, tm *auth.TokenManag
 		log:           log,
 		staticFS:      staticFS,
 		activeDeploys: make(map[string]bool),
+		activeBackups: make(map[string]bool),
+		commander:     h,
 	}
+	s.notifier = monitor.NewNotifier(log, s.defaultChannel)
+	s.evaluator = monitor.NewEvaluator(st, h, s.notifier, s.openSecret, log)
+	return s
 }
 
 func (s *Server) Router() http.Handler {
@@ -90,6 +117,13 @@ func (s *Server) Router() http.Handler {
 		pr.Post("/api/v1/auth/password", s.handleChangePassword)
 		pr.Get("/api/v1/audit-logs", s.handleListAuditLogs)
 		pr.Get("/api/v1/overview", s.handleOverview)
+		pr.Get("/api/v1/inbox", s.handleInbox)
+
+		// Instance settings (notification channel, digest, schedules)
+		pr.Get("/api/v1/settings", s.handleGetSettings)
+		pr.With(auth.RequireRole("owner", "admin")).Put("/api/v1/settings", s.handleUpdateSettings)
+		pr.With(auth.RequireRole("owner", "admin")).Post("/api/v1/settings/notify-test", s.handleNotifyTest)
+		pr.With(auth.RequireRole("owner", "admin")).Post("/api/v1/settings/digest-now", s.handleDigestNow)
 
 		// VPS Nodes
 		pr.Get("/api/v1/nodes", s.handleListNodes)
@@ -103,6 +137,7 @@ func (s *Server) Router() http.Handler {
 		pr.Get("/api/v1/projects", s.handleListProjects)
 		pr.Get("/api/v1/projects/{id}", s.handleGetProject)
 		pr.Get("/api/v1/projects/{id}/deployments", s.handleListDeployments)
+		pr.Get("/api/v1/deployments/{id}", s.handleGetDeployment)
 		pr.Get("/api/v1/projects/{id}/secrets", s.handleListSecrets)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects", s.handleCreateProject)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/projects/{id}", s.handleUpdateProject)
@@ -131,6 +166,7 @@ func (s *Server) Router() http.Handler {
 		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/databases/{id}", s.handleDeleteDatabase)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/databases/{id}/health", s.handleCheckDatabaseHealth)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/databases/{id}/project", s.handleAssignDatabaseProject)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/databases/{id}/schedule", s.handleUpdateBackupSchedule)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/databases/{id}/backups", s.handleTriggerDBBackup)
 		pr.With(auth.RequireRole("owner", "admin")).Post("/api/v1/databases/{id}/restore", s.handleRestoreDBBackup)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/databases/{id}/query", s.handleDBQuery)
@@ -253,8 +289,10 @@ func isOriginAllowed(origin, reqHost string) bool {
 	if reqHost != "" && strings.EqualFold(u.Host, reqHost) {
 		return true
 	}
-	hostOnly := u.Hostname()
-	if hostOnly == "localhost" || hostOnly == "127.0.0.1" {
+	// Loopback browser origins (Vite dev server, SSH tunnels) are only trusted when the
+	// control plane itself is reached over loopback, so a public deployment never
+	// accepts credentialed requests from arbitrary localhost apps.
+	if isLoopbackHost(u.Hostname()) && isLoopbackHost(hostnameOf(reqHost)) {
 		return true
 	}
 	if raw := strings.TrimSpace(os.Getenv("NODOS_ALLOWED_ORIGINS")); raw != "" {
@@ -265,4 +303,16 @@ func isOriginAllowed(origin, reqHost string) bool {
 		}
 	}
 	return false
+}
+
+func isLoopbackHost(h string) bool {
+	h = strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]"))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func hostnameOf(hostport string) string {
+	if u, err := url.Parse("http://" + hostport); err == nil {
+		return u.Hostname()
+	}
+	return hostport
 }

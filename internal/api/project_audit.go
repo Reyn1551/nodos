@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/reynboo/nodos/internal/security"
+	"github.com/reynboo/nodos/internal/store"
 )
 
 // ProjectAuditCheck describes a single security, reliability, or maintenance check result.
@@ -42,14 +43,18 @@ type ProjectAuditReport struct {
 var reEnvLine = regexp.MustCompile(`(?m)^[A-Za-z_][A-Za-z0-9_]{1,63}=`)
 
 func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	id := chi.URLParam(r, "id")
-	p, err := s.store.GetProject(ctx, id)
+	p, err := s.store.GetProject(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "project not found")
 		return
 	}
+	report := s.runProjectAudit(r.Context(), p)
+	s.audit(r, "project.audit", "project", p.ID, fmt.Sprintf("Audit score=%d grade=%s pass=%d warn=%d fail=%d", report.Score, report.Grade, report.Summary.Pass, report.Summary.Warn, report.Summary.Fail))
+	writeJSON(w, http.StatusOK, report)
+}
 
+// runProjectAudit runs every production-readiness check for a project and stores the report.
+func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectAuditReport {
 	checks := make([]ProjectAuditCheck, 0, 10)
 	allowPrivate := security.AllowPrivateTargets()
 	baseURL := strings.TrimRight(strings.TrimSpace(p.AppURL), "/")
@@ -534,7 +539,7 @@ func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
 				Title:    "Database Backup Hygiene",
 				Status:   "fail",
 				Detail:   "Database(s) missing a verified backup in the last 7 days: " + strings.Join(staleBackups, ", "),
-				Fix:      "Open the Databases tab and trigger a backup snapshot or verify the backup cron schedule before making code changes.",
+				Fix:      "Open Databases, press Backup now, and check the error of the last attempt. Scheduled backups run automatically once the VPS agent is online.",
 			})
 		} else {
 			checks = append(checks, ProjectAuditCheck{
@@ -617,6 +622,9 @@ func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
 				Detail:   fmt.Sprintf("%d encrypted secret(s) tracked, Git repo linked, and release history healthy.", len(secrets)),
 			})
 		}
+
+		// 11 & 12. Server checkout drift and dependency vulnerabilities (read on the VPS by nodos-agent)
+		checks = append(checks, s.inspectProjectChecks(ctx, p)...)
 	}
 
 	score := 100
@@ -660,8 +668,7 @@ func (s *Server) handleAuditProject(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.SaveProjectAudit(ctx, p.ID, report.Score, string(raw))
 		_ = s.store.EvaluateCompliance(ctx)
 	}
-	s.audit(r, "project.audit", "project", p.ID, fmt.Sprintf("Audit score=%d grade=%s pass=%d warn=%d fail=%d", score, grade, summary.Pass, summary.Warn, summary.Fail))
-	writeJSON(w, http.StatusOK, report)
+	return report
 }
 
 func probeSensitivePath(ctx context.Context, client *http.Client, targetURL string) (body string, status int, ok bool) {

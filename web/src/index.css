@@ -24,6 +24,14 @@
   --color-ink-micro: #4a4a4a;
   --color-hairline: #d4d4d4;
 
+  --color-danger: #b42318;
+  --color-danger-soft: #fef3f2;
+  --color-danger-line: #fecdca;
+  --color-warn-ink: #7a5200;
+  --color-warn-soft: #fff8db;
+  --color-warn-line: #f5d565;
+  --color-ok-soft: #ecf8f1;
+
   --radius-shell: 36px;
   --radius-bento: 24px;
   --radius-squircle: 14px;
@@ -45,6 +53,19 @@
     color: var(--color-ink-primary);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+  }
+
+  /* Touch targets: every control is at least 44 x 44 px, whatever its utility classes say. */
+  button,
+  select,
+  [role='button'],
+  input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='range']) {
+    min-height: 44px;
+  }
+
+  button,
+  [role='button'] {
+    min-width: 44px;
   }
 
   input::placeholder,

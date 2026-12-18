@@ -1,11 +1,13 @@
 export type PageKey =
   | 'overview'
+  | 'inbox'
   | 'vps'
   | 'projects'
   | 'docker'
   | 'databases'
   | 'apis'
   | 'alerts'
+  | 'settings'
 
 export interface User {
   id: string
@@ -81,9 +83,19 @@ export interface VPSNode {
   processes?: ProcessInfo[]
   systemd_units?: SystemdUnit[]
   cron_jobs?: CronJob[]
+  updates?: UpdateStatus
   containers_count: number
   last_seen_at?: string
   created_at: string
+}
+
+export interface UpdateStatus {
+  manager: string
+  pending_total: number
+  pending_security: number
+  reboot_required: boolean
+  checked_at: string
+  error?: string
 }
 
 export interface NodeMetricPoint {
@@ -194,6 +206,10 @@ export interface DBBackup {
   size_bytes: number
   checksum_sha256: string
   error_msg?: string
+  trigger_source?: 'manual' | 'scheduled' | 'pre-restore' | string
+  verified?: boolean
+  verify_detail?: string
+  offsite_status?: string
   created_at: string
 }
 
@@ -202,8 +218,10 @@ export interface Deployment {
   project_id: string
   environment: string
   commit_sha: string
+  previous_commit?: string
+  kind?: 'deploy' | 'rollback' | 'auto-rollback' | string
   branch: string
-  status: string
+  status: 'running' | 'succeeded' | 'failed' | 'rolled_back' | string
   triggered_by: string
   build_log: string
   created_at: string
@@ -274,6 +292,9 @@ export interface AlertRule {
   cooldown_sec: number
   channel_type: string
   channel_target: string
+  channel_target_hint?: string
+  uses_default_channel?: boolean
+  metric_description?: string
   enabled: boolean
   created_at: string
 }
@@ -341,4 +362,50 @@ export interface OverviewStats {
   recent_incidents: Incident[]
   node_summaries: VPSNode[]
   project_summaries: Project[]
+}
+
+export interface InboxItem {
+  id: string
+  severity: 'critical' | 'warning' | 'info' | string
+  category: string
+  title: string
+  detail?: string
+  fix?: string
+  page: PageKey | 'account' | string
+  target_id?: string
+  since?: string
+}
+
+export interface InboxPayload {
+  items: InboxItem[]
+  counts: Record<string, number>
+  summary: {
+    nodes_online: number
+    nodes_total: number
+    projects: number
+    open_incidents: number
+    backups_ok_24h: number
+    backups_failed_24h: number
+    databases_total: number
+    databases_backed_up_36h: number
+  }
+}
+
+export interface SettingsView {
+  notify: {
+    configured: boolean
+    source: 'settings' | 'env' | 'none' | string
+    channel_type: string
+    channel_target_hint?: string
+  }
+  digest_enabled: boolean
+  digest_hour: number
+  digest_last_sent?: string
+  audit_interval_hours: number
+  deploy_auto_rollback: boolean
+  deploy_health_timeout_sec: number
+  backup_keep: number
+  backup_timeout_min: number
+  server_timezone: string
+  server_time: string
 }

@@ -29,10 +29,12 @@ func SampleSystemdUnits(ctx context.Context, limit int) ([]protocol.SystemdUnit,
 		return nil, "unavailable"
 	}
 
-	units := make([]protocol.SystemdUnit, 0, limit)
+	// Failed units always come first and are never truncated (capped at 200) so the
+	// control plane can alert on them even when a host runs hundreds of services.
+	var failed, rest []protocol.SystemdUnit
 	sc := bufio.NewScanner(strings.NewReader(string(out)))
 	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
+		fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(sc.Text()), "● "))
 		if len(fields) < 4 {
 			continue
 		}
@@ -40,16 +42,28 @@ func SampleSystemdUnits(ctx context.Context, limit int) ([]protocol.SystemdUnit,
 		if len(fields) > 4 {
 			desc = strings.Join(fields[4:], " ")
 		}
-		units = append(units, protocol.SystemdUnit{
+		u := protocol.SystemdUnit{
 			Name:        fields[0],
 			LoadState:   fields[1],
 			ActiveState: fields[2],
 			SubState:    fields[3],
 			Description: desc,
-		})
-		if len(units) >= limit {
+		}
+		if u.ActiveState == "failed" {
+			if len(failed) < 200 {
+				failed = append(failed, u)
+			}
+			continue
+		}
+		rest = append(rest, u)
+	}
+	units := make([]protocol.SystemdUnit, 0, limit+len(failed))
+	units = append(units, failed...)
+	for _, u := range rest {
+		if len(units) >= limit && len(units) >= len(failed) {
 			break
 		}
+		units = append(units, u)
 	}
 	return units, "healthy"
 }

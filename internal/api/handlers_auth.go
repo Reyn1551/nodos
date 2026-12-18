@@ -260,6 +260,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to update password")
 		return
 	}
+	s.store.RemoveInitialAdminPasswordFile()
+	s.refreshWeakAdminFlag(r.Context())
 	s.audit(r, "auth.password_changed", "user", u.ID, "Updated account password")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

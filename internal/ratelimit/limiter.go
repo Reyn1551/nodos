@@ -12,9 +12,9 @@ import (
 )
 
 type bucket struct {
-	count     int
-	resetAt   time.Time
-	lastSeen  time.Time
+	count    int
+	resetAt  time.Time
+	lastSeen time.Time
 }
 
 // Limiter provides bounded-memory sliding/fixed-window rate limiting per key.

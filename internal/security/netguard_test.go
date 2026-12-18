@@ -3,6 +3,7 @@ package security
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -108,9 +109,12 @@ func TestValidateComposeAndBackupPaths(t *testing.T) {
 	// Symlink escaping allowed root must fail.
 	escapeLink := filepath.Join(allowedRoot, "escaped")
 	if err := os.Symlink(outsideDir, escapeLink); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ValidateComposePath(filepath.Join(escapeLink, "docker-compose.yml")); err == nil {
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		// Windows needs Developer Mode or admin rights to create symlinks.
+		t.Logf("skipping symlink escape assertion on windows: %v", err)
+	} else if _, err := ValidateComposePath(filepath.Join(escapeLink, "docker-compose.yml")); err == nil {
 		t.Fatal("expected escaping compose symlink to be rejected")
 	}
 

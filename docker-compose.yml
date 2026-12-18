@@ -12,10 +12,17 @@ services:
       NODOS_ADDR: "${NODOS_ADDR:-:8080}"
       NODOS_DATA_DIR: "${NODOS_DATA_DIR:-/data}"
       NODOS_ADMIN_EMAIL: "${NODOS_ADMIN_EMAIL:-admin@nodos.local}"
-      NODOS_ADMIN_PASSWORD: "${NODOS_ADMIN_PASSWORD:-nodos-admin-123}"
+      # Leave empty to get a random password written to /data/initial-admin-password.txt
+      NODOS_ADMIN_PASSWORD: "${NODOS_ADMIN_PASSWORD:-}"
       NODOS_ALLOWED_ORIGINS: "${NODOS_ALLOWED_ORIGINS:-}"
       NODOS_ALLOW_PRIVATE_TARGETS: "${NODOS_ALLOW_PRIVATE_TARGETS:-false}"
       NODOS_PUBLIC_URL: "${NODOS_PUBLIC_URL:-}"
+      NODOS_COMPOSE_ROOTS: "${NODOS_COMPOSE_ROOTS:-}"
+      NODOS_NOTIFY_TELEGRAM: "${NODOS_NOTIFY_TELEGRAM:-}"
+      NODOS_NOTIFY_DISCORD: "${NODOS_NOTIFY_DISCORD:-}"
+      NODOS_NOTIFY_SLACK: "${NODOS_NOTIFY_SLACK:-}"
+      NODOS_NOTIFY_WEBHOOK: "${NODOS_NOTIFY_WEBHOOK:-}"
+      TZ: "${TZ:-UTC}"
       GOMEMLIMIT: "${NODOS_SERVER_MEM_LIMIT:-24MiB}"
       GOGC: "${NODOS_GOGC:-50}"
     volumes:
@@ -55,6 +62,9 @@ services:
       NODOS_HOST_PROC: "/host/proc"
       NODOS_HOST_CGROUP: "/host/cgroup"
       NODOS_HOST_OS_RELEASE: "/host/etc/os-release"
+      NODOS_BACKUP_DIR: "/var/backups/nodos"
+      NODOS_BACKUP_RCLONE_REMOTE: "${NODOS_BACKUP_RCLONE_REMOTE:-}"
+      TZ: "${TZ:-UTC}"
       GOMEMLIMIT: "${NODOS_AGENT_MEM_LIMIT:-12MiB}"
       GOGC: "${NODOS_GOGC:-50}"
     mem_limit: 48m

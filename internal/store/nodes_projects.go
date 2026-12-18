@@ -17,16 +17,16 @@ import (
 
 func (s *Store) GetNode(ctx context.Context, id string) (*VPSNode, error) {
 	var n VPSNode
-	var specRaw, metricsRaw, procRaw, sysRaw, cronRaw string
+	var specRaw, metricsRaw, procRaw, sysRaw, cronRaw, updRaw string
 	var lastSeen sql.NullTime
 
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, name, hostname, agent_version, spec_json, status, docker_status, systemd_status,
-		        latest_metrics_json, processes_json, systemd_json, cron_json, last_seen_at, created_at,
+		        latest_metrics_json, processes_json, systemd_json, cron_json, updates_json, last_seen_at, created_at,
 		        (SELECT COUNT(*) FROM containers c WHERE c.node_id = vps_nodes.id)
 		 FROM vps_nodes WHERE id = ?`, id,
 	).Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &specRaw, &n.Status, &n.DockerStatus, &n.SystemdStatus,
-		&metricsRaw, &procRaw, &sysRaw, &cronRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt)
+		&metricsRaw, &procRaw, &sysRaw, &cronRaw, &updRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt)
 	if err != nil {
 		return nil, err
 	}
@@ -44,13 +44,14 @@ func (s *Store) GetNode(ctx context.Context, id string) (*VPSNode, error) {
 	_ = json.Unmarshal([]byte(procRaw), &n.Processes)
 	_ = json.Unmarshal([]byte(sysRaw), &n.SystemdUnits)
 	_ = json.Unmarshal([]byte(cronRaw), &n.CronJobs)
+	n.Updates = decodeUpdates(updRaw)
 	return &n, nil
 }
 
 func (s *Store) ListNodes(ctx context.Context) ([]VPSNode, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, name, hostname, agent_version, spec_json, status, docker_status, systemd_status,
-		        latest_metrics_json, last_seen_at, created_at,
+		        latest_metrics_json, systemd_json, updates_json, last_seen_at, created_at,
 		        (SELECT COUNT(*) FROM containers c WHERE c.node_id = vps_nodes.id)
 		 FROM vps_nodes ORDER BY created_at DESC`,
 	)
@@ -62,10 +63,10 @@ func (s *Store) ListNodes(ctx context.Context) ([]VPSNode, error) {
 	out := make([]VPSNode, 0)
 	for rows.Next() {
 		var n VPSNode
-		var specRaw, metricsRaw string
+		var specRaw, metricsRaw, sysRaw, updRaw string
 		var lastSeen sql.NullTime
 		if err := rows.Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &specRaw, &n.Status, &n.DockerStatus, &n.SystemdStatus,
-			&metricsRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt); err != nil {
+			&metricsRaw, &sysRaw, &updRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt); err != nil {
 			return nil, err
 		}
 		if lastSeen.Valid {
@@ -79,6 +80,8 @@ func (s *Store) ListNodes(ctx context.Context) ([]VPSNode, error) {
 				n.LatestMetrics = &hm
 			}
 		}
+		_ = json.Unmarshal([]byte(sysRaw), &n.SystemdUnits)
+		n.Updates = decodeUpdates(updRaw)
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -128,6 +131,10 @@ func (s *Store) SaveMetricsBatch(ctx context.Context, nodeID string, batch proto
 	if batch.CronJobs != nil {
 		setClauses = append(setClauses, "cron_json = ?")
 		args = append(args, mustJSON(batch.CronJobs))
+	}
+	if batch.Updates != nil {
+		setClauses = append(setClauses, "updates_json = ?")
+		args = append(args, mustJSON(batch.Updates))
 	}
 	args = append(args, nodeID)
 	updateQuery := "UPDATE vps_nodes SET " + strings.Join(setClauses, ", ") + " WHERE id = ?"
@@ -631,27 +638,89 @@ func (s *Store) AuthenticateProjectKey(ctx context.Context, rawKey string) (*Pro
 	return s.GetProject(ctx, id)
 }
 
-func (s *Store) RecordDeployment(ctx context.Context, d Deployment) error {
+func (s *Store) RecordDeployment(ctx context.Context, d Deployment) (*Deployment, error) {
 	if d.ID == "" {
 		d.ID = "dep_" + uuid.NewString()[:10]
 	}
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = time.Now().UTC()
 	}
+	if d.Kind == "" {
+		d.Kind = "deploy"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO deployments (id, project_id, environment, commit_sha, branch, status, triggered_by, build_log, created_at, finished_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ProjectID, d.Environment, d.CommitSHA, d.Branch, d.Status, d.TriggeredBy, d.BuildLog, d.CreatedAt, d.FinishedAt,
+		`INSERT INTO deployments (id, project_id, environment, kind, commit_sha, previous_commit, branch, status, triggered_by, build_log, created_at, finished_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ProjectID, d.Environment, d.Kind, d.CommitSHA, d.PreviousCommit, d.Branch, d.Status, d.TriggeredBy, d.BuildLog, d.CreatedAt, d.FinishedAt,
 	)
-	if err == nil && d.Status == "succeeded" && d.CommitSHA != "" {
+	if err != nil {
+		return nil, err
+	}
+	if d.Status == "succeeded" && d.CommitSHA != "" {
 		_, _ = s.db.ExecContext(ctx, `UPDATE projects SET active_commit = ? WHERE id = ?`, d.CommitSHA, d.ProjectID)
 	}
-	return err
+	return &d, nil
+}
+
+// FinishDeployment stores the final status, commits, and log of a running deployment.
+func (s *Store) FinishDeployment(ctx context.Context, d Deployment) error {
+	fin := time.Now().UTC()
+	if d.FinishedAt != nil {
+		fin = *d.FinishedAt
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE deployments SET status = ?, commit_sha = ?, previous_commit = ?, build_log = ?, finished_at = ? WHERE id = ?`,
+		d.Status, d.CommitSHA, d.PreviousCommit, d.BuildLog, fin, d.ID,
+	)
+	if err != nil {
+		return err
+	}
+	if d.Status == "succeeded" && d.CommitSHA != "" {
+		_, _ = s.db.ExecContext(ctx, `UPDATE projects SET active_commit = ? WHERE id = ?`, d.CommitSHA, d.ProjectID)
+	}
+	return nil
+}
+
+// FailStaleDeployments marks deployments left "running" by a previous server process as failed.
+func (s *Store) FailStaleDeployments(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE deployments SET status = 'failed', finished_at = ?,
+		        build_log = build_log || char(10) || '[nodos] control plane restarted while this deployment was running; real outcome unknown, check the server.'
+		 WHERE status = 'running'`, time.Now().UTC(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Store) GetDeployment(ctx context.Context, id string) (*Deployment, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, project_id, environment, kind, commit_sha, previous_commit, branch, status, triggered_by, build_log, created_at, finished_at
+		 FROM deployments WHERE id = ?`, id)
+	return scanDeployment(row)
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanDeployment(sc rowScanner) (*Deployment, error) {
+	var d Deployment
+	var fin sql.NullTime
+	if err := sc.Scan(&d.ID, &d.ProjectID, &d.Environment, &d.Kind, &d.CommitSHA, &d.PreviousCommit, &d.Branch, &d.Status, &d.TriggeredBy, &d.BuildLog, &d.CreatedAt, &fin); err != nil {
+		return nil, err
+	}
+	if fin.Valid {
+		t := fin.Time
+		d.FinishedAt = &t
+	}
+	return &d, nil
 }
 
 func (s *Store) ListDeployments(ctx context.Context, projectID string) ([]Deployment, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, project_id, environment, commit_sha, branch, status, triggered_by, build_log, created_at, finished_at
+		`SELECT id, project_id, environment, kind, commit_sha, previous_commit, branch, status, triggered_by, build_log, created_at, finished_at
 		 FROM deployments WHERE project_id = ? ORDER BY created_at DESC LIMIT 50`, projectID,
 	)
 	if err != nil {
@@ -660,16 +729,11 @@ func (s *Store) ListDeployments(ctx context.Context, projectID string) ([]Deploy
 	defer rows.Close()
 	out := make([]Deployment, 0)
 	for rows.Next() {
-		var d Deployment
-		var fin sql.NullTime
-		if err := rows.Scan(&d.ID, &d.ProjectID, &d.Environment, &d.CommitSHA, &d.Branch, &d.Status, &d.TriggeredBy, &d.BuildLog, &d.CreatedAt, &fin); err != nil {
+		d, err := scanDeployment(rows)
+		if err != nil {
 			return nil, err
 		}
-		if fin.Valid {
-			t := fin.Time
-			d.FinishedAt = &t
-		}
-		out = append(out, d)
+		out = append(out, *d)
 	}
 	return out, rows.Err()
 }
@@ -1019,4 +1083,21 @@ func ValidateReadOnlySQL(query string) error {
 		return errors.New("multiple statements are not allowed")
 	}
 	return nil
+}
+
+func decodeUpdates(raw string) *protocol.UpdateStatus {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var u protocol.UpdateStatus
+	if json.Unmarshal([]byte(raw), &u) != nil {
+		return nil
+	}
+	return &u
+}
+
+// SetProjectActiveCommit records which commit is running after a rollback.
+func (s *Store) SetProjectActiveCommit(ctx context.Context, projectID, commit string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE projects SET active_commit = ? WHERE id = ?`, commit, projectID)
+	return err
 }

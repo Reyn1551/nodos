@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -51,6 +50,7 @@ type Runner struct {
 	lastDockerAt        time.Time
 	lastSystemdAt       time.Time
 	lastCronAt          time.Time
+	lastUpdatesAt       time.Time
 	cachedDockerStatus  string
 	cachedSystemdStatus string
 }
@@ -144,6 +144,7 @@ const (
 	processSampleInterval   = 30 * time.Second
 	systemdSampleInterval   = 60 * time.Second
 	cronSampleInterval      = 60 * time.Second
+	updatesSampleInterval   = 6 * time.Hour
 )
 
 func (r *Runner) Run(ctx context.Context) {
@@ -309,6 +310,11 @@ func (r *Runner) sampleMetricsPayload(ctx context.Context) protocol.MetricsBatch
 	needProc := r.lastProcAt.IsZero() || now.Sub(r.lastProcAt) >= processSampleInterval
 	needSystemd := r.lastSystemdAt.IsZero() || now.Sub(r.lastSystemdAt) >= systemdSampleInterval
 	needCron := r.lastCronAt.IsZero() || now.Sub(r.lastCronAt) >= cronSampleInterval
+	needUpdates := r.lastUpdatesAt.IsZero() || now.Sub(r.lastUpdatesAt) >= updatesSampleInterval
+	if needUpdates {
+		// Claim the slot before sampling so a concurrent sample does not run the package manager twice.
+		r.lastUpdatesAt = now
+	}
 	r.cacheMu.Unlock()
 
 	payload := protocol.MetricsBatchPayload{
@@ -342,6 +348,9 @@ func (r *Runner) sampleMetricsPayload(ctx context.Context) protocol.MetricsBatch
 		r.cacheMu.Lock()
 		r.lastCronAt = now
 		r.cacheMu.Unlock()
+	}
+	if needUpdates {
+		payload.Updates = collector.SampleOSUpdates(ctx)
 	}
 	return payload
 }
@@ -495,11 +504,7 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 			resp.Error = "invalid pid"
 			return resp
 		}
-		sig := syscall.SIGTERM
-		if req.Args["signal"] == "SIGKILL" {
-			sig = syscall.SIGKILL
-		}
-		if err := syscall.Kill(pid, sig); err != nil {
+		if err := signalProcess(pid, req.Args["signal"] == "SIGKILL"); err != nil {
 			resp.Error = err.Error()
 			return resp
 		}
@@ -543,23 +548,20 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 		resp.Success = true
 
 	case "db_backup":
-		path, sha, sizeBytes, err := collector.BackupDatabase(ctx, req.Target, req.Args)
+		// Long jobs must not die when the websocket reconnects halfway through.
+		res, err := collector.BackupDatabase(context.WithoutCancel(ctx), req.Target, req.Args)
 		if err != nil {
 			resp.Error = err.Error()
 			return resp
 		}
 		resp.Success = true
-		resp.Stdout = path
-		if raw, merr := json.Marshal(map[string]any{
-			"file_path":       path,
-			"checksum_sha256": sha,
-			"size_bytes":      sizeBytes,
-		}); merr == nil {
+		resp.Stdout = res.FilePath
+		if raw, merr := json.Marshal(res); merr == nil {
 			resp.Data = raw
 		}
 
 	case "db_restore":
-		out, err := collector.RestoreDatabase(ctx, req.Target, req.Args)
+		out, err := collector.RestoreDatabase(context.WithoutCancel(ctx), req.Target, req.Args)
 		resp.Stdout = out
 		if err != nil {
 			resp.Error = err.Error()
@@ -603,38 +605,28 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 		}
 
 	case "deploy_run":
-		cleanCompose, err := security.ValidateComposePath(req.Target)
-		if err != nil {
-			resp.Error = err.Error()
-			return resp
-		}
-		dir := filepath.Dir(cleanCompose)
-		cmdCtx, cancel := context.WithTimeout(ctx, 55*time.Second)
-		defer cancel()
-
-		var logs strings.Builder
-		if _, statErr := os.Stat(filepath.Join(dir, ".git")); statErr == nil {
-			gitCmd := exec.CommandContext(cmdCtx, "git", "pull", "--ff-only")
-			gitCmd.Dir = dir
-			out, gerr := gitCmd.CombinedOutput()
-			logs.Write(out)
-			if gerr != nil {
-				resp.Stdout = logs.String()
-				resp.Error = gerr.Error()
-				return resp
-			}
-		}
-		dcCmd := exec.CommandContext(cmdCtx, "docker", "compose", "-f", cleanCompose, "up", "-d", "--build")
-		dcCmd.Dir = dir
-		out, err := dcCmd.CombinedOutput()
-		logs.Write(out)
-		resp.Stdout = logs.String()
-		if err != nil {
-			resp.Error = err.Error()
-			return resp
+		res, logs, err := collector.RunDeploy(context.WithoutCancel(ctx), req.Target, req.Args)
+		resp.Stdout = logs
+		if raw, merr := json.Marshal(res); merr == nil {
+			resp.Data = raw
 		}
 		r.invalidateCache("docker")
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
 		resp.Success = true
+
+	case "project_inspect":
+		res, err := collector.InspectProject(ctx, req.Target)
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		resp.Success = true
+		if raw, merr := json.Marshal(res); merr == nil {
+			resp.Data = raw
+		}
 
 	default:
 		resp.Error = "unknown command action: " + req.Action
@@ -673,17 +665,17 @@ func (r *Runner) stopProcessPermanently(ctx context.Context, targetPID string) (
 		return fmt.Sprintf("permanently disabled and stopped systemd unit %s (PID %d, %s)\n%s", unit, pid, comm, strings.TrimSpace(string(out))), nil
 	}
 
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+	if err := signalProcess(pid, false); err != nil {
 		return "", err
 	}
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		time.Sleep(150 * time.Millisecond)
-		if err := syscall.Kill(pid, 0); err != nil {
+		if !processAlive(pid) {
 			return fmt.Sprintf("terminated standalone process PID %d (%s) with SIGTERM", pid, comm), nil
 		}
 	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := signalProcess(pid, true); err != nil && processAlive(pid) {
 		return "", err
 	}
 	return fmt.Sprintf("force-killed standalone process PID %d (%s) with SIGKILL", pid, comm), nil
