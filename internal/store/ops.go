@@ -134,6 +134,27 @@ func (s *Store) UpdateDatabaseHealth(ctx context.Context, id, status string, act
 	return s.GetDatabase(ctx, id)
 }
 
+// UpdateDatabaseTargetMeta updates db_name and username for a registered database when non-empty.
+func (s *Store) UpdateDatabaseTargetMeta(ctx context.Context, id, dbName, username string) (*DatabaseRecord, error) {
+	id = strings.TrimSpace(id)
+	dbName = strings.TrimSpace(dbName)
+	username = strings.TrimSpace(username)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE databases
+		 SET db_name = COALESCE(NULLIF(?, ''), db_name),
+		     username = COALESCE(NULLIF(?, ''), username)
+		 WHERE id = ?`,
+		dbName, username, id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errors.New("database not found")
+	}
+	return s.GetDatabase(ctx, id)
+}
+
 // UpdateDatabaseProject links or unlinks a database record to a project.
 func (s *Store) UpdateDatabaseProject(ctx context.Context, id, projectID string) (*DatabaseRecord, error) {
 	id = strings.TrimSpace(id)

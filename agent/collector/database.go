@@ -154,12 +154,20 @@ func parseRedisInfo(raw string, rep *DBHealthReport) {
 }
 
 func resolveDockerTarget(ctx context.Context, cname, engine, dbName, user string) (string, string) {
+	dbName = strings.TrimSpace(dbName)
+	user = strings.TrimSpace(user)
 	metaDB, metaUser, _ := InspectDockerDBMeta(ctx, cname, engine)
-	if strings.TrimSpace(dbName) == "" {
+	if metaUser != "" && (user == "" || user == "postgres" || user == "root") {
+		user = metaUser
+	}
+	if metaDB != "" && (dbName == "" || dbName == "postgres" || dbName == "mysql") {
 		dbName = metaDB
 	}
-	if strings.TrimSpace(user) == "" {
-		user = metaUser
+	if err := security.ValidateDBArg(dbName, false); err != nil {
+		dbName = ""
+	}
+	if err := security.ValidateDBArg(user, false); err != nil {
+		user = ""
 	}
 	return dbName, user
 }

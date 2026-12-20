@@ -143,6 +143,19 @@ func (s *Server) discoverDatabases(ctx context.Context, projectFilterID string) 
 			if prev.ProjectID == "" && resolvedProjectID != "" {
 				_, _ = s.store.UpdateDatabaseProject(ctx, prev.ID, resolvedProjectID)
 			}
+			if prev.DBName == "postgres" || prev.DBName == "mysql" || prev.Username == "postgres" || prev.Username == "root" {
+				metaDB, metaUser := s.inspectDockerMeta(ctx, c.NodeID, cleanName, engine)
+				nextDB, nextUser := "", ""
+				if metaDB != "" && (prev.DBName == "postgres" || prev.DBName == "mysql") && metaDB != prev.DBName {
+					nextDB = metaDB
+				}
+				if metaUser != "" && (prev.Username == "postgres" || prev.Username == "root") && metaUser != prev.Username {
+					nextUser = metaUser
+				}
+				if nextDB != "" || nextUser != "" {
+					_, _ = s.store.UpdateDatabaseTargetMeta(ctx, prev.ID, nextDB, nextUser)
+				}
+			}
 			continue
 		}
 		if byNodeEngineName[nodeEngKey] {
@@ -152,27 +165,12 @@ func (s *Server) discoverDatabases(ctx context.Context, projectFilterID string) 
 		dbName := defDBName
 		user := defUser
 
-		// Best-effort non-secret env metadata lookup on the connected agent
-		inspectCtx, inspectCancel := context.WithTimeout(ctx, 5*time.Second)
-		resp, cmdErr := s.hub.SendCommand(inspectCtx, c.NodeID, protocol.CommandRequest{
-			Action:     "db_inspect_container",
-			Target:     cleanName,
-			Args:       map[string]string{"engine": engine},
-			TimeoutSec: 5,
-		})
-		inspectCancel()
-		if cmdErr == nil && resp != nil && resp.Success && len(resp.Data) > 0 {
-			var meta struct {
-				DBName   string `json:"db_name"`
-				Username string `json:"username"`
+		if metaDB, metaUser := s.inspectDockerMeta(ctx, c.NodeID, cleanName, engine); metaDB != "" || metaUser != "" {
+			if metaDB != "" {
+				dbName = metaDB
 			}
-			if json.Unmarshal(resp.Data, &meta) == nil {
-				if strings.TrimSpace(meta.DBName) != "" {
-					dbName = strings.TrimSpace(meta.DBName)
-				}
-				if strings.TrimSpace(meta.Username) != "" {
-					user = strings.TrimSpace(meta.Username)
-				}
+			if metaUser != "" {
+				user = metaUser
 			}
 		}
 
@@ -220,6 +218,28 @@ func (s *Server) discoverDatabases(ctx context.Context, projectFilterID string) 
 		TotalCount:    len(out),
 		Databases:     out,
 	}, nil
+}
+
+func (s *Server) inspectDockerMeta(ctx context.Context, nodeID, cleanName, engine string) (string, string) {
+	inspectCtx, inspectCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer inspectCancel()
+	resp, cmdErr := s.hub.SendCommand(inspectCtx, nodeID, protocol.CommandRequest{
+		Action:     "db_inspect_container",
+		Target:     cleanName,
+		Args:       map[string]string{"engine": engine},
+		TimeoutSec: 5,
+	})
+	if cmdErr != nil || resp == nil || !resp.Success || len(resp.Data) == 0 {
+		return "", ""
+	}
+	var meta struct {
+		DBName   string `json:"db_name"`
+		Username string `json:"username"`
+	}
+	if json.Unmarshal(resp.Data, &meta) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(meta.DBName), strings.TrimSpace(meta.Username)
 }
 
 func (s *Server) checkDatabaseHealth(ctx context.Context, db *store.DatabaseRecord) (*store.DatabaseRecord, map[string]any, error) {
