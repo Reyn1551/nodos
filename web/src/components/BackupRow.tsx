@@ -9,6 +9,38 @@ const TRIGGER_LABEL: Record<string, string> = {
   'pre-restore': 'safety copy before restore',
 }
 
+// Progress indicator displayed while an agent is streaming, compressing, and verifying a snapshot.
+export function BackupProgress({ elapsedSec, dbName }: { elapsedSec: number; dbName: string }) {
+  const stage =
+    elapsedSec < 3
+      ? 'Connecting to VPS agent...'
+      : elapsedSec < 9
+      ? 'Streaming & compressing database dump...'
+      : 'Verifying gzip & SHA-256 integrity...'
+  const pct = elapsedSec < 3 ? 28 : elapsedSec < 9 ? 62 : 86
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="rounded-[14px] border border-vermilion/25 bg-canvas p-3 text-xs"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium text-ink-primary">
+          {stage} <span className="font-mono text-ink-secondary">({dbName})</span>
+        </span>
+        <span className="shrink-0 font-mono font-semibold text-vermilion">{elapsedSec}s</span>
+      </div>
+      <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface-tile">
+        <div
+          className="h-full rounded-full bg-vermilion transition-all duration-500 animate-pulse"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
+  )
+}
+
 // One backup attempt: status, whether the file was read back and checked, off-site copy, and a restore button.
 export function BackupRow({ backup: b, onRestore }: { backup: DBBackup; onRestore?: () => void }) {
   const offsiteFailed = b.offsite_status?.startsWith('failed')

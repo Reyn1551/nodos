@@ -40,7 +40,7 @@ import { StatusBadge } from '../components/Charts'
 import { TerminalPanel } from '../components/TerminalPanel'
 import { ConfirmModal } from '../components/ConfirmModal'
 import { DeployPanel } from '../components/projects/DeployPanel'
-import { BackupRow } from '../components/BackupRow'
+import { BackupProgress, BackupRow } from '../components/BackupRow'
 
 interface ProjectsPageProps {
   projects: Project[]
@@ -96,8 +96,10 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const [dockerLinkMsg, setDockerLinkMsg] = useState('')
   const [discoveringDB, setDiscoveringDB] = useState(false)
   const [dbActionMsg, setDbActionMsg] = useState('')
+  const [dbActionErr, setDbActionErr] = useState('')
   const [checkingDBId, setCheckingDBId] = useState('')
   const [backingUpDBId, setBackingUpDBId] = useState('')
+  const [backupElapsedSec, setBackupElapsedSec] = useState(0)
   const [expandedDBId, setExpandedDBId] = useState('')
   const [dbBackups, setDbBackups] = useState<Record<string, DBBackup[]>>({})
   const [restoreTarget, setRestoreTarget] = useState<{ db: DatabaseRecord; backup: DBBackup } | null>(null)
@@ -144,11 +146,21 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
       setDiscoverMsg('')
       setDockerLinkMsg('')
       setDbActionMsg('')
+      setDbActionErr('')
       setExpandedDBId('')
       setSettingsMsg('')
       loadDetail(selectedId, revealSecrets).catch(() => {})
     }
   }, [selectedId, revealSecrets])
+
+  useEffect(() => {
+    if (!backingUpDBId) return
+    setBackupElapsedSec(0)
+    const id = window.setInterval(() => {
+      setBackupElapsedSec((s) => s + 1)
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [backingUpDBId])
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -279,6 +291,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const handleDiscoverDatabases = async () => {
     if (!detail) return
     setActionErr('')
+    setDbActionErr('')
     setDbActionMsg('')
     setDiscoveringDB(true)
     try {
@@ -293,7 +306,8 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
       await loadDetail(detail.project.id)
       onRefresh()
     } catch (err: any) {
-      setActionErr(err?.message || 'Failed to auto-detect project databases')
+      const errMsg = err?.message || 'Failed to auto-detect project databases'
+      setDbActionErr(errMsg)
     } finally {
       setDiscoveringDB(false)
     }
@@ -302,6 +316,7 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const handleCheckDBHealth = async (db: DatabaseRecord) => {
     if (!detail) return
     setActionErr('')
+    setDbActionErr('')
     setDbActionMsg('')
     setCheckingDBId(db.id)
     try {
@@ -313,7 +328,8 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
       await loadDetail(detail.project.id)
       onRefresh()
     } catch (err: any) {
-      setActionErr(err?.message || `Health check failed for ${db.name}`)
+      const errMsg = err?.message || `Health check failed for ${db.name}`
+      setDbActionErr(errMsg)
     } finally {
       setCheckingDBId('')
     }
@@ -327,7 +343,9 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
   const handleBackupDB = async (db: DatabaseRecord) => {
     if (!detail) return
     setActionErr('')
+    setDbActionErr('')
     setDbActionMsg('')
+    setBackupElapsedSec(0)
     setBackingUpDBId(db.id)
     try {
       const res = await apiFetch<{ backup?: DBBackup; response?: { error?: string } }>(
@@ -335,18 +353,21 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
         { method: 'POST' }
       )
       if (res.backup?.status === 'failed') {
-        setActionErr(res.backup.error_msg || `Backup failed for ${db.name}`)
+        setDbActionErr(res.backup.error_msg || `Backup failed for ${db.name}`)
       } else {
-        setDbActionMsg(`Encrypted snapshot created for ${db.name}.`)
+        const sizeLabel = res.backup?.size_bytes ? ` (${formatBytes(res.backup.size_bytes)})` : ''
+        const verifyLabel = res.backup?.verified ? ' · verified' : ''
+        setDbActionMsg(`Encrypted snapshot created for ${db.name}${sizeLabel}${verifyLabel}.`)
       }
-      setExpandedDBId(db.id)
-      await loadDBBackups(db.id)
-      await loadDetail(detail.project.id)
-      onRefresh()
     } catch (err: any) {
-      setActionErr(err?.message || `Backup failed for ${db.name}`)
+      const errMsg = err?.message || `Backup failed for ${db.name}`
+      setDbActionErr(errMsg)
     } finally {
       setBackingUpDBId('')
+      setExpandedDBId(db.id)
+      await loadDBBackups(db.id).catch(() => {})
+      await loadDetail(detail.project.id).catch(() => {})
+      onRefresh()
     }
   }
 
@@ -359,13 +380,14 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
     try {
       await loadDBBackups(dbId)
     } catch (err: any) {
-      setActionErr(err?.message || 'Failed to load backup snapshots')
+      setDbActionErr(err?.message || 'Failed to load backup snapshots')
     }
   }
 
   const handleRestoreDB = async () => {
     if (!detail || !restoreTarget) return
     setActionErr('')
+    setDbActionErr('')
     setDbActionMsg('')
     try {
       const res = await apiFetch<{ success?: boolean; stdout?: string; error?: string }>(
@@ -379,14 +401,14 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
         }
       )
       if (res.error) {
-        setActionErr(res.error)
+        setDbActionErr(res.error)
       } else {
         setDbActionMsg(`Rollback completed for ${restoreTarget.db.name} (${restoreTarget.db.db_name}).`)
       }
       await loadDetail(detail.project.id)
       onRefresh()
     } catch (err: any) {
-      setActionErr(err?.message || 'Failed to restore snapshot')
+      setDbActionErr(err?.message || 'Failed to restore snapshot')
     } finally {
       setRestoreTarget(null)
     }
@@ -1046,6 +1068,16 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                   </div>
 
                   <div className="mt-3 space-y-3">
+                    {dbActionMsg && (
+                      <div className="rounded-[14px] bg-emerald/15 px-3.5 py-2.5 text-xs font-medium text-[#1b7a46]">
+                        {dbActionMsg}
+                      </div>
+                    )}
+                    {dbActionErr && (
+                      <div className="rounded-[14px] border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                        {dbActionErr}
+                      </div>
+                    )}
                     {!detail.databases || detail.databases.length === 0 ? (
                       <p className="text-xs text-ink-secondary">
                         No databases linked yet. Click <span className="font-semibold">Auto-Detect DBs</span> to scan running Postgres, MySQL, MariaDB, Redis, or MongoDB containers on your VPS.
@@ -1095,8 +1127,8 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                                   disabled={backingUpDBId === db.id}
                                   className="inline-flex items-center gap-1.5 rounded-[12px] bg-vermilion px-3 py-1.5 font-semibold text-white hover:brightness-110 disabled:opacity-50"
                                 >
-                                  <Download className="h-3.5 w-3.5" />
-                                  {backingUpDBId === db.id ? 'Backing up...' : 'Backup Now'}
+                                  <Download className={`h-3.5 w-3.5 ${backingUpDBId === db.id ? 'animate-bounce' : ''}`} />
+                                  {backingUpDBId === db.id ? `Backing up (${backupElapsedSec}s)...` : 'Backup Now'}
                                 </button>
                                 <button
                                   type="button"
@@ -1108,6 +1140,12 @@ export function ProjectsPage({ projects, nodes, onRefresh }: ProjectsPageProps) 
                                 </button>
                               </div>
                             </div>
+
+                            {backingUpDBId === db.id && (
+                              <div className="mt-3">
+                                <BackupProgress elapsedSec={backupElapsedSec} dbName={db.name} />
+                              </div>
+                            )}
 
                             {isExpanded && (
                               <div className="mt-3 space-y-2 border-t border-hairline pt-3">

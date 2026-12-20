@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Database, Download, Play, Plus, Activity, Trash2 } from 'lucide-react'
 import { DBBackup, DatabaseRecord, Project, VPSNode } from '../types'
-import { BackupRow } from '../components/BackupRow'
+import { BackupProgress, BackupRow } from '../components/BackupRow'
 import { apiFetch, formatBytes, timeAgo } from '../lib/api'
 import { StatusBadge } from '../components/Charts'
 import { ConfirmModal } from '../components/ConfirmModal'
@@ -27,6 +27,7 @@ export function DatabasesPage({
   const [sqlResult, setSqlResult] = useState('')
   const [restoreTarget, setRestoreTarget] = useState<DBBackup | null>(null)
   const [backingUp, setBackingUp] = useState(false)
+  const [backupElapsedSec, setBackupElapsedSec] = useState(0)
   const [cronInput, setCronInput] = useState('')
   const [savingCron, setSavingCron] = useState(false)
   const [nextRun, setNextRun] = useState('')
@@ -180,6 +181,7 @@ export function DatabasesPage({
     if (!selectedDB) return
     setDbErr('')
     setMsg('')
+    setBackupElapsedSec(0)
     setBackingUp(true)
     try {
       const res = await apiFetch<{ backup?: DBBackup }>(
@@ -189,7 +191,8 @@ export function DatabasesPage({
       if (res.backup?.status === 'failed') {
         setDbErr(res.backup.error_msg || 'Backup snapshot failed.')
       } else {
-        setMsg('Backup created and verified.')
+        const sizeLabel = res.backup?.size_bytes ? ` (${formatBytes(res.backup.size_bytes)})` : ''
+        setMsg(`Backup created${res.backup?.verified ? ' and verified' : ''}${sizeLabel}.`)
       }
       onRefresh()
     } catch (err: any) {
@@ -199,6 +202,15 @@ export function DatabasesPage({
       await loadBackups(selectedDB.id).catch(() => {})
     }
   }
+
+  useEffect(() => {
+    if (!backingUp) return
+    setBackupElapsedSec(0)
+    const id = window.setInterval(() => {
+      setBackupElapsedSec((s) => s + 1)
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [backingUp])
 
   const saveSchedule = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -492,9 +504,12 @@ export function DatabasesPage({
                   disabled={backingUp}
                   className="inline-flex min-h-11 items-center gap-1.5 rounded-[12px] bg-vermilion px-4 text-sm font-semibold text-white transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
                 >
-                  <Download className="h-4 w-4" aria-hidden="true" /> {backingUp ? 'Backing up' : 'Back up now'}
+                  <Download className={`h-4 w-4 ${backingUp ? 'animate-bounce' : ''}`} aria-hidden="true" />{' '}
+                  {backingUp ? `Backing up (${backupElapsedSec}s)` : 'Back up now'}
                 </button>
               </div>
+
+              {backingUp && <BackupProgress elapsedSec={backupElapsedSec} dbName={selectedDB.name} />}
 
               <div className="rounded-[20px] bg-canvas p-4">
                 {backups.length === 0 ? (
