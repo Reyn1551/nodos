@@ -41,9 +41,12 @@ type Server struct {
 
 	notifier  *monitor.Notifier
 	evaluator *monitor.Evaluator
+	checker   *monitor.SyntheticChecker
 
 	// commander sends commands to agents; it is the hub in production and a fake in tests.
 	commander commander
+
+	guard *loginGuard
 
 	baseCtx   context.Context
 	weakAdmin atomic.Bool
@@ -66,9 +69,12 @@ func NewServer(st *store.Store, h *hub.Hub, v *crypto.Vault, tm *auth.TokenManag
 		activeDeploys: make(map[string]bool),
 		activeBackups: make(map[string]bool),
 		commander:     h,
+		guard:         newLoginGuard(),
 	}
 	s.notifier = monitor.NewNotifier(log, s.defaultChannel)
 	s.evaluator = monitor.NewEvaluator(st, h, s.notifier, s.openSecret, log)
+	s.checker = monitor.NewSyntheticChecker(st, log)
+	h.OnHostSecurity = s.processHostSecurity
 	return s
 }
 
@@ -89,6 +95,7 @@ func (s *Server) Router() http.Handler {
 	r.Head("/install.sh", s.handleInstallScript)
 	r.Get("/downloads/nodos-agent-linux-{arch}", s.handleDownloadAgentBinary)
 	r.Head("/downloads/nodos-agent-linux-{arch}", s.handleDownloadAgentBinary)
+	r.Get("/downloads/nodos-agent-linux-{arch:amd64|arm64}.sha256", s.handleDownloadAgentBinary)
 
 	// Agent enrollment & WebSocket gateway
 	r.With(enrollLimiter.Middleware).Post("/api/v1/agents/enroll", s.handleAgentEnroll)
@@ -101,12 +108,12 @@ func (s *Server) Router() http.Handler {
 	r.With(loginLimiter.Middleware).Post("/api/v1/auth/login", s.handleLogin)
 	r.With(loginLimiter.Middleware).Post("/api/v1/auth/login/totp", s.handleLoginTOTP)
 
-	// WebSocket live stream (accepts short-lived ws_live ticket or session token)
-	r.With(auth.WSMiddleware(s.tm)).Get("/ws/live", s.hub.HandleLiveWS)
+	// WebSocket live stream (accepts a short-lived ws_live ticket in the query string)
+	r.With(auth.WSMiddleware(s.tm, s.checkSession)).Get("/ws/live", s.handleLiveWS)
 
 	// Protected user routes
 	r.Group(func(pr chi.Router) {
-		pr.Use(auth.Middleware(s.tm))
+		pr.Use(auth.Middleware(s.tm, s.checkSession))
 
 		pr.Get("/api/v1/auth/me", s.handleMe)
 		pr.Post("/api/v1/auth/ws-ticket", s.handleWSTicket)
@@ -114,10 +121,18 @@ func (s *Server) Router() http.Handler {
 		pr.Post("/api/v1/auth/totp/setup", s.handleTOTPSetup)
 		pr.Post("/api/v1/auth/totp/enable", s.handleTOTPEnable)
 		pr.Post("/api/v1/auth/totp/disable", s.handleTOTPDisable)
+		pr.Post("/api/v1/auth/totp/recovery-codes", s.handleRecoveryCodes)
+		pr.Get("/api/v1/auth/sessions", s.handleListSessions)
+		pr.Delete("/api/v1/auth/sessions/{id}", s.handleRevokeSession)
+		pr.Post("/api/v1/auth/sessions/revoke-others", s.handleRevokeOtherSessions)
+		pr.Post("/api/v1/auth/logout", s.handleLogout)
 		pr.Post("/api/v1/auth/password", s.handleChangePassword)
 		pr.Get("/api/v1/audit-logs", s.handleListAuditLogs)
 		pr.Get("/api/v1/overview", s.handleOverview)
 		pr.Get("/api/v1/inbox", s.handleInbox)
+		pr.Get("/api/v1/security", s.handleSecurity)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/dismissals", s.handleDismiss)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/dismissals/restore", s.handleRestoreDismissed)
 
 		// Instance settings (notification channel, digest, schedules)
 		pr.Get("/api/v1/settings", s.handleGetSettings)
@@ -149,6 +164,7 @@ func (s *Server) Router() http.Handler {
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/sync-manifest", s.handleSyncManifest)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/projects/{id}/deploy", s.handleDeployProject)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Put("/api/v1/projects/{id}/secrets", s.handleUpdateSecrets)
+		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/projects/{id}/secrets/{secretId}", s.handleDeleteSecret)
 
 		// Docker & Compose
 		pr.Get("/api/v1/docker/containers", s.handleListContainers)
@@ -176,6 +192,10 @@ func (s *Server) Router() http.Handler {
 		pr.Get("/api/v1/apis/metrics", s.handleListAPIMetrics)
 		pr.Get("/api/v1/errors", s.handleListErrorGroups)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/apis", s.handleCreateAPIEndpoint)
+		pr.Get("/api/v1/apis/{id}/history", s.handleAPIEndpointHistory)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/apis/{id}", s.handleUpdateAPIEndpoint)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/apis/{id}/check", s.handleCheckAPIEndpointNow)
+		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/errors/{id}/resolve", s.handleResolveErrorGroup)
 		pr.With(auth.RequireRole("owner", "admin")).Delete("/api/v1/apis/{id}", s.handleDeleteAPIEndpoint)
 
 		// Alerts, Incidents & Maintenance
@@ -212,6 +232,11 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 		cleaned = "index.html"
 	}
 	f, err := s.staticFS.Open(cleaned)
+	if err != nil && strings.HasPrefix(cleaned, "assets/") {
+		// A missing build file must not be answered with index.html: the browser would cache HTML as JS.
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		cleaned = "index.html"
 		f, err = s.staticFS.Open(cleaned)
@@ -233,6 +258,11 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 		cleaned = "index.html"
 	}
 
+	if strings.HasPrefix(cleaned, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable") // names contain a content hash
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	if rs, ok := f.(io.ReadSeeker); ok {
 		http.ServeContent(w, r, cleaned, time.Time{}, rs)
 		return
@@ -246,12 +276,15 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		w.Header().Set(
 			"Content-Security-Policy",
-			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';",
 		)
 		next.ServeHTTP(w, r)
 	})

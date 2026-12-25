@@ -1,10 +1,13 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/reynboo/nodos/internal/auth"
@@ -121,6 +124,14 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 			projectDBs = append(projectDBs, db)
 		}
 	}
+	trend, _ := s.store.ListAuditScores(r.Context(), p.ID, 30)
+	if uptime, err := s.store.UptimeSummaries(r.Context(), time.Now()); err == nil {
+		for i := range projectEndpoints {
+			if u, ok := uptime[projectEndpoints[i].ID]; ok {
+				projectEndpoints[i].Uptime = &u
+			}
+		}
+	}
 	var lastAudit *ProjectAuditReport
 	if p.LastAuditJSON != "" {
 		var rep ProjectAuditReport
@@ -137,6 +148,7 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		"endpoints":   projectEndpoints,
 		"databases":   projectDBs,
 		"audit":       lastAudit,
+		"audit_trend": trend,
 	})
 }
 
@@ -148,6 +160,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		Name        *string  `json:"name"`
 		ProjectType *string  `json:"project_type"`
 		AppURL      *string  `json:"app_url"`
 		ComposePath *string  `json:"compose_path"`
@@ -158,6 +171,14 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
+	}
+	name := cur.Name
+	if req.Name != nil {
+		name = cleanLine(*req.Name)
+		if name == "" || len(name) > 120 {
+			writeError(w, http.StatusBadRequest, "name must be 1 to 120 characters")
+			return
+		}
 	}
 	projectType := cur.ProjectType
 	if req.ProjectType != nil {
@@ -197,7 +218,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	if req.Containers != nil {
 		containers = req.Containers
 	}
-	updated, err := s.store.UpdateProjectSettings(r.Context(), cur.ID, projectType, appURL, composePath, repoURL, nodeIDs, containers)
+	updated, err := s.store.UpdateProjectSettings(r.Context(), cur.ID, name, projectType, appURL, composePath, repoURL, nodeIDs, containers)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -325,4 +346,19 @@ func (s *Server) handleUpdateSecrets(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "secrets.upsert", "project", id, "Updated secret "+keyName)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+}
+
+func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	keyName, err := s.store.DeleteSecret(r.Context(), id, chi.URLParam(r, "secretId"))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "secret not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "secrets.delete", "project", id, "Deleted secret "+keyName)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }

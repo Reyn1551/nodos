@@ -1,370 +1,529 @@
-import { useEffect, useState } from 'react'
-import { Bell, CalendarClock, Shield, Trash2 } from 'lucide-react'
-import { AlertRule, AuditLog, Incident, MaintenanceWindow } from '../types'
+import { useCallback, useEffect, useState } from 'react'
+import { BellOff, Download, Plus, Trash2 } from 'lucide-react'
+import { AlertRule, AuditLog, Incident, MaintenanceWindow, VPSNode } from '../types'
 import { apiFetch, timeAgo } from '../lib/api'
+import { navigate } from '../lib/route'
 import { StatusBadge } from '../components/Charts'
+import { ConfirmModal } from '../components/ConfirmModal'
+import { btnDanger, btnPrimary, btnSecondary, cardCls, Field, inputCls, Modal, Notice, PageHeader, Segmented, SeverityPill, Spinner, Steps } from '../components/ui'
 
-const fieldCls =
-  'mt-1 min-h-11 w-full rounded-[12px] border border-hairline bg-canvas px-3 text-sm text-ink-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion'
+interface AlertsAuditPageProps {
+  tab: string
+  nodes: VPSNode[]
+  canManage: boolean
+}
 
-export function AlertsAuditPage() {
-  const [tab, setTab] = useState<'rules' | 'maintenance' | 'audit'>('rules')
-  const [rules, setRules] = useState<AlertRule[]>([])
+const TABS = [
+  { value: 'rules', label: 'Incidents and rules' },
+  { value: 'maintenance', label: 'Mute alerts' },
+  { value: 'audit', label: 'Audit log' },
+] as const
+type Tab = (typeof TABS)[number]['value']
+
+/** Name, unit and a sensible start value per metric. A unit of null means the rule has no threshold. */
+const METRICS: Record<string, { label: string; unit: string | null; start?: number; below?: boolean }> = {
+  node_offline: { label: 'Server stopped reporting', unit: null },
+  cpu_pct: { label: 'CPU', unit: '%', start: 90 },
+  mem_pct: { label: 'Memory', unit: '%', start: 90 },
+  disk_pct: { label: 'Disk', unit: '%', start: 85 },
+  disk_forecast_days: { label: 'Days until the disk is full', unit: 'days', start: 7, below: true },
+  endpoint_down: { label: 'Address is down', unit: null },
+  endpoint_latency_ms: { label: 'Response time of an address', unit: 'ms', start: 2000 },
+  ssl_expiry_days: { label: 'Days until a certificate ends', unit: 'days', start: 14, below: true },
+  container_unhealthy: { label: 'Project container stopped or unhealthy', unit: null },
+  systemd_failed: { label: 'Service failed', unit: null },
+  backup_stale: { label: 'Hours since the last backup', unit: 'hours', start: 36 },
+  backup_failed: { label: 'Backup failed', unit: null },
+  os_updates: { label: 'Pending security updates', unit: 'updates', start: 1 },
+  host_security: { label: 'Critical security findings on a server', unit: 'findings', start: 1 },
+  ssh_failed_logins: { label: 'Failed SSH logins in 24 hours', unit: 'logins', start: 500 },
+}
+/** Metrics measured on a server, which can be limited to one. */
+const PER_SERVER = new Set(['node_offline', 'cpu_pct', 'mem_pct', 'disk_pct', 'disk_forecast_days', 'os_updates', 'host_security', 'ssh_failed_logins'])
+
+function describe(r: AlertRule): string {
+  const m = METRICS[r.metric_type]
+  if (!m) return `${r.metric_type} at ${r.threshold}`
+  return m.unit === null ? m.label : `${m.label}: ${r.threshold} ${m.unit} or ${m.below ? 'less' : 'more'}`
+}
+
+export function AlertsAuditPage({ tab: rawTab, nodes, canManage }: AlertsAuditPageProps) {
+  const tab: Tab = TABS.find((t) => t.value === rawTab)?.value || 'rules'
+  return (
+    <div className="space-y-6">
+      <PageHeader title="Alerts">What went wrong, what Nodos warns about, and who did what.</PageHeader>
+      <Segmented<Tab> label="Alerts view" options={TABS} value={tab} onChange={(t) => navigate('alerts', '', t)} />
+      {tab === 'rules' && <Rules nodes={nodes} canManage={canManage} />}
+      {tab === 'maintenance' && <Mute nodes={nodes} canManage={canManage} />}
+      {tab === 'audit' && <Audit />}
+    </div>
+  )
+}
+
+function Rules({ nodes, canManage }: { nodes: VPSNode[]; canManage: boolean }) {
+  const [rules, setRules] = useState<AlertRule[] | null>(null)
+  const [metrics, setMetrics] = useState<string[]>([])
   const [incidents, setIncidents] = useState<Incident[]>([])
-  const [windows, setWindows] = useState<MaintenanceWindow[]>([])
-  const [audits, setAudits] = useState<AuditLog[]>([])
+  const [show, setShow] = useState<'active' | 'all'>('active')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState('')
+  const [adding, setAdding] = useState(false)
+  const [removing, setRemoving] = useState<AlertRule | null>(null)
 
-  // Rule form
-  const [rName, setRName] = useState('')
-  const [rMetric, setRMetric] = useState('cpu_pct')
-  const [rThreshold, setRThreshold] = useState('85')
-  const [rChanType, setRChanType] = useState('default')
-  const [rChanTarget, setRChanTarget] = useState('')
-  const [metricTypes, setMetricTypes] = useState<Record<string, string>>({ cpu_pct: 'CPU usage percent' })
-  const [creating, setCreating] = useState(false)
-  const metricKeys = Object.keys(metricTypes).sort()
-
-  // Maintenance form
-  const [mName, setMName] = useState('')
-  const [mMinutes, setMMinutes] = useState('60')
-  const [alertErr, setAlertErr] = useState('')
-
-  const loadAll = async () => {
-    const [rRes, iRes, mRes, aRes] = await Promise.all([
-      apiFetch<{ items: AlertRule[]; metric_types?: Record<string, string> }>('/api/v1/alerts/rules'),
-      apiFetch<{ items: Incident[] }>('/api/v1/incidents?status=all'),
-      apiFetch<{ items: MaintenanceWindow[] }>('/api/v1/maintenance'),
-      apiFetch<{ items: AuditLog[] }>('/api/v1/audit-logs?limit=80'),
+  const load = useCallback(async () => {
+    const [r, i] = await Promise.all([
+      apiFetch<{ items: AlertRule[] | null; metric_types?: Record<string, string> }>('/api/v1/alerts/rules'),
+      apiFetch<{ items: Incident[] | null }>('/api/v1/incidents?status=all'),
     ])
-    setRules(rRes.items || [])
-    if (rRes.metric_types && Object.keys(rRes.metric_types).length) setMetricTypes(rRes.metric_types)
-    setIncidents(iRes.items || [])
-    setWindows(mRes.items || [])
-    setAudits(aRes.items || [])
-  }
-
-  useEffect(() => {
-    loadAll().catch(() => {})
+    setRules(r.items || [])
+    setMetrics(Object.keys(r.metric_types || {}))
+    setIncidents(i.items || [])
   }, [])
 
-  const createRule = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setAlertErr('')
-    const threshold = parseFloat(rThreshold)
-    if (Number.isNaN(threshold)) {
-      setAlertErr('Threshold must be a number')
-      return
+  useEffect(() => {
+    const tick = () => {
+      if (!document.hidden) load().catch((err) => setError(err.message))
     }
-    setCreating(true)
+    tick()
+    const timer = setInterval(tick, 20000)
+    return () => clearInterval(timer)
+  }, [load])
+
+  const run = async (id: string, path: string, init: RequestInit) => {
+    setBusy(id)
+    setError('')
     try {
-      const useDefault = rChanType === 'default'
+      await apiFetch(path, init)
+      await load()
+    } catch (err: any) {
+      setError(err.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const active = incidents.filter((i) => i.status !== 'resolved')
+  const list = show === 'active' ? active : incidents
+  const nodeName = (id: string) => nodes.find((n) => n.id === id)?.name || id
+
+  return (
+    <div className="space-y-4">
+      {error && (
+        <Notice tone="error" onClose={() => setError('')}>
+          {error}
+        </Notice>
+      )}
+      <section className={cardCls} aria-labelledby="incidents-h">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="incidents-h" className="text-lg font-medium">
+            Incidents
+          </h2>
+          <Segmented
+            label="Which incidents"
+            value={show}
+            onChange={setShow}
+            options={[
+              { value: 'active', label: `Active (${active.length})` },
+              { value: 'all', label: 'Last 100' },
+            ]}
+          />
+        </div>
+        {rules !== null && list.length === 0 && <p className="mt-2 text-sm text-ink-secondary">{show === 'active' ? 'Nothing is wrong right now.' : 'No incident was recorded.'}</p>}
+        <ul className="mt-1 divide-y divide-hairline">
+          {list.map((i) => (
+            <li key={i.id} className="flex flex-wrap items-center gap-3 py-3">
+              <div className="min-w-0 flex-1 basis-64">
+                <p className="flex flex-wrap items-center gap-2">
+                  <SeverityPill severity={i.severity} />
+                  <span className="min-w-0 break-words text-sm font-semibold">{i.title}</span>
+                </p>
+                <p className="mt-0.5 break-words text-sm text-ink-secondary"><Steps text={i.details} /></p>
+                <p className="text-xs text-ink-secondary">
+                  {i.target_name}, started {timeAgo(i.created_at)}
+                  {i.resolved_at && `, ended ${timeAgo(i.resolved_at)}`}
+                  {i.ack_by && `, seen by ${i.ack_by}`}
+                </p>
+              </div>
+              <StatusBadge status={i.status} />
+              {i.status === 'open' && (
+                <button disabled={busy !== ''} onClick={() => void run(i.id, `/api/v1/incidents/${i.id}/ack`, { method: 'POST' })} className={btnSecondary}>
+                  I am on it
+                </button>
+              )}
+              {i.status !== 'resolved' && (
+                <button disabled={busy !== ''} onClick={() => void run(i.id, `/api/v1/incidents/${i.id}/resolve`, { method: 'POST' })} className={btnSecondary}>
+                  {busy === i.id && <Spinner />} Resolve
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section className={cardCls} aria-labelledby="rules-h">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="rules-h" className="text-lg font-medium">
+            Rules ({rules?.length ?? 0})
+          </h2>
+          <button onClick={() => setAdding(true)} className={btnPrimary}>
+            <Plus className="h-4 w-4" aria-hidden="true" /> Add rule
+          </button>
+        </div>
+        {rules?.length === 0 && <p className="mt-2 text-sm text-ink-secondary">No rule, so nothing raises an alert.</p>}
+        <ul className="mt-1 divide-y divide-hairline">
+          {(rules || []).map((r) => (
+            <li key={r.id} className="flex flex-wrap items-center gap-3 py-2.5">
+              <div className="min-w-0 flex-1 basis-60">
+                <p className="break-words text-sm font-semibold">{r.name}</p>
+                <p className="break-words text-xs text-ink-secondary">
+                  {describe(r)}
+                  {r.target_id && r.target_id !== '*' && `, on ${nodeName(r.target_id)}`}, to {r.uses_default_channel ? 'the default channel' : `${r.channel_type} ${r.channel_target_hint || ''}`}
+                </p>
+              </div>
+              <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={r.enabled}
+                  disabled={busy !== ''}
+                  aria-label={`${r.name} is on`}
+                  onChange={() => void run(r.id, `/api/v1/alerts/rules/${r.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !r.enabled }) })}
+                  className="switch"
+                />
+                {r.enabled ? 'On' : 'Off'}
+              </label>
+              {canManage && (
+                <button onClick={() => setRemoving(r)} aria-label={`Delete rule ${r.name}`} className={btnDanger}>
+                  <Trash2 className="h-4 w-4" aria-hidden="true" /> Delete
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      {adding && (
+        <AddRule
+          metrics={metrics}
+          nodes={nodes}
+          onClose={() => setAdding(false)}
+          onAdded={async () => {
+            setAdding(false)
+            await load().catch((err) => setError(err.message))
+          }}
+        />
+      )}
+      <ConfirmModal
+        open={!!removing}
+        title={`Delete ${removing?.name}?`}
+        description="Nodos stops warning about this. To pause it instead, switch it off."
+        confirmLabel="Delete rule"
+        onCancel={() => setRemoving(null)}
+        onConfirm={async () => {
+          await apiFetch(`/api/v1/alerts/rules/${removing!.id}`, { method: 'DELETE' })
+          setRemoving(null)
+          await load()
+        }}
+      />
+    </div>
+  )
+}
+
+function AddRule({ metrics, nodes, onClose, onAdded }: { metrics: string[]; nodes: VPSNode[]; onClose: () => void; onAdded: () => Promise<void> }) {
+  const [metric, setMetric] = useState('cpu_pct')
+  const [name, setName] = useState('')
+  const [threshold, setThreshold] = useState('90')
+  const [target, setTarget] = useState('')
+  const [minutes, setMinutes] = useState('0')
+  const [channel, setChannel] = useState('default')
+  const [channelTarget, setChannelTarget] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const m = METRICS[metric]
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
       await apiFetch('/api/v1/alerts/rules', {
         method: 'POST',
         body: JSON.stringify({
-          name: rName,
-          metric_type: rMetric,
-          threshold,
-          channel_type: useDefault ? '' : rChanType,
-          channel_target: useDefault ? '' : rChanTarget,
+          name: name.trim() || m?.label || metric,
+          metric_type: metric,
+          threshold: m?.unit === null ? 0 : Number(threshold),
+          target_id: PER_SERVER.has(metric) ? target : '',
+          duration_sec: Number(minutes) * 60,
+          channel_type: channel === 'default' ? '' : channel,
+          channel_target: channel === 'default' ? '' : channelTarget,
         }),
       })
-      setRName('')
-      setRChanTarget('')
-      await loadAll()
+      await onAdded()
     } catch (err: any) {
-      setAlertErr(err?.message || 'Failed to create alert rule')
-    } finally {
-      setCreating(false)
-    }
-  }
-
-  const toggleRule = async (r: AlertRule) => {
-    setAlertErr('')
-    try {
-      await apiFetch(`/api/v1/alerts/rules/${r.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ enabled: !r.enabled }),
-      })
-      await loadAll()
-    } catch (err: any) {
-      setAlertErr(err?.message || 'Failed to update alert rule')
-    }
-  }
-
-  const createMaint = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setAlertErr('')
-    try {
-      await apiFetch('/api/v1/maintenance', {
-        method: 'POST',
-        body: JSON.stringify({ name: mName, minutes: parseInt(mMinutes, 10) || 60 }),
-      })
-      setMName('')
-      await loadAll()
-    } catch (err: any) {
-      setAlertErr(err?.message || 'Failed to create maintenance window')
+      setError(err.message)
+      setBusy(false)
     }
   }
 
   return (
-    <div className="space-y-6">
-      {alertErr && (
-        <div className="rounded-[16px] border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
-          {alertErr}
+    <Modal title="Add an alert rule" onClose={onClose}>
+      <form onSubmit={submit} className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="sm:col-span-2">
+          <Field label="Warn me about">
+            {(id) => (
+              <select
+                id={id}
+                data-autofocus
+                value={metric}
+                onChange={(e) => {
+                  setMetric(e.target.value)
+                  setThreshold(String(METRICS[e.target.value]?.start ?? 1))
+                }}
+                className={inputCls}
+              >
+                {(metrics.length ? metrics : Object.keys(METRICS))
+                  .map((k) => ({ k, label: METRICS[k]?.label || k }))
+                  .sort((a, b) => a.label.localeCompare(b.label))
+                  .map(({ k, label }) => (
+                    <option key={k} value={k}>
+                      {label}
+                    </option>
+                  ))}
+              </select>
+            )}
+          </Field>
         </div>
-      )}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-medium tracking-tight text-ink-primary">
-            Alerts, Maintenance & Audit
-          </h1>
-          <p className="text-sm text-ink-secondary">
-            Configure threshold notifications, mute windows, and inspect the immutable action trail.
-          </p>
-        </div>
-
-        <div className="flex rounded-full bg-surface-tile p-1 text-xs font-medium">
-          {(
-            [
-              ['rules', 'Alert Rules & Incidents'],
-              ['maintenance', 'Maintenance Windows'],
-              ['audit', 'Audit Trail'],
-            ] as const
-          ).map(([k, label]) => (
-            <button
-              key={k}
-              onClick={() => setTab(k)}
-              className={`min-h-11 rounded-full px-4 transition ${
-                tab === k
-                  ? 'bg-canvas font-semibold text-ink-primary shadow-xs'
-                  : 'text-ink-secondary hover:text-ink-primary'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {tab === 'rules' && (
-        <div className="space-y-5">
-          <form
-            onSubmit={createRule}
-            className="grid gap-3 rounded-[24px] border border-hairline bg-surface-outer p-5 md:grid-cols-2 xl:grid-cols-6"
-          >
-            <div className="xl:col-span-2">
-              <label htmlFor="rule-name" className="text-xs font-medium text-ink-secondary">Rule name</label>
-              <input
-                id="rule-name"
-                required
-                value={rName}
-                onChange={(e) => setRName(e.target.value)}
-                placeholder="e.g. Shop disk almost full"
-                className={fieldCls}
-              />
-            </div>
-            <div className="xl:col-span-2">
-              <label htmlFor="rule-metric" className="text-xs font-medium text-ink-secondary">Watch</label>
-              <select id="rule-metric" value={rMetric} onChange={(e) => setRMetric(e.target.value)} className={fieldCls}>
-                {metricKeys.map((k) => (
-                  <option key={k} value={k}>
-                    {k}: {metricTypes[k]}
+        {m?.unit !== null && (
+          <Field label={`At this many ${m?.unit || ''} or ${m?.below ? 'less' : 'more'}`}>
+            {(id) => <input id={id} type="number" min={0} step="any" required value={threshold} onChange={(e) => setThreshold(e.target.value)} className={inputCls} />}
+          </Field>
+        )}
+        <Field label="After it lasts">
+          {(id) => (
+            <select id={id} value={minutes} onChange={(e) => setMinutes(e.target.value)} className={inputCls}>
+              <option value="0">Right away</option>
+              <option value="2">2 minutes</option>
+              <option value="5">5 minutes</option>
+              <option value="15">15 minutes</option>
+            </select>
+          )}
+        </Field>
+        {PER_SERVER.has(metric) && (
+          <Field label="Server">
+            {(id) => (
+              <select id={id} value={target} onChange={(e) => setTarget(e.target.value)} className={inputCls}>
+                <option value="">All servers</option>
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
                   </option>
                 ))}
               </select>
-            </div>
-            <div>
-              <label htmlFor="rule-threshold" className="text-xs font-medium text-ink-secondary">Threshold</label>
-              <input
-                id="rule-threshold"
-                inputMode="decimal"
-                value={rThreshold}
-                onChange={(e) => setRThreshold(e.target.value)}
-                className={`${fieldCls} font-mono`}
-              />
-            </div>
-            <div>
-              <label htmlFor="rule-chan" className="text-xs font-medium text-ink-secondary">Send to</label>
-              <select id="rule-chan" value={rChanType} onChange={(e) => setRChanType(e.target.value)} className={fieldCls}>
-                <option value="default">Default channel (Settings)</option>
-                <option value="discord">Discord webhook</option>
-                <option value="slack">Slack webhook</option>
-                <option value="telegram">Telegram (token|chat id)</option>
-                <option value="webhook">HTTP webhook</option>
-              </select>
-            </div>
-            {rChanType !== 'default' && (
-              <div className="md:col-span-2 xl:col-span-4">
-                <label htmlFor="rule-target" className="text-xs font-medium text-ink-secondary">
-                  {rChanType === 'telegram' ? 'Bot token | chat id' : 'Webhook URL'}
-                </label>
-                <input
-                  id="rule-target"
-                  required
-                  value={rChanTarget}
-                  onChange={(e) => setRChanTarget(e.target.value)}
-                  autoComplete="off"
-                  spellCheck={false}
-                  className={`${fieldCls} font-mono`}
-                />
-              </div>
             )}
-            <div className="flex items-end">
-              <button
-                type="submit"
-                disabled={creating}
-                className="min-h-11 w-full rounded-[12px] bg-vermilion px-4 text-sm font-semibold text-white transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
-              >
-                {creating ? 'Adding' : 'Add rule'}
-              </button>
-            </div>
-          </form>
-
-          <div className="grid gap-5 lg:grid-cols-2">
-            <div className="rounded-[24px] border border-hairline bg-canvas p-5">
-              <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
-                <Bell className="h-4 w-4 text-vermilion" /> Configured Rules
-              </div>
-              <div className="space-y-2">
-                {rules.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex items-center justify-between rounded-[14px] bg-surface-outer px-4 py-3 text-xs"
-                  >
-                    <div>
-                      <div className="font-semibold">{r.name}</div>
-                      <div className="font-mono text-[11px] text-ink-micro">
-                        {r.metric_type} &gt;= {r.threshold} ·{' '}
-                        {r.uses_default_channel ? 'default channel' : `${r.channel_type} ${r.channel_target_hint || ''}`}
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => toggleRule(r)}
-                      className={`min-h-11 rounded-full px-3 font-semibold ${
-                        r.enabled ? 'bg-emerald/15 text-[#1b7a46]' : 'bg-surface-tile text-ink-micro'
-                      }`}
-                    >
-                      {r.enabled ? 'Enabled' : 'Paused'}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="rounded-[24px] border border-hairline bg-canvas p-5">
-              <h3 className="mb-3 text-sm font-semibold">Incident Timeline</h3>
-              <div className="max-h-[320px] space-y-2 overflow-auto">
-                {incidents.length === 0 ? (
-                  <p className="text-xs text-ink-secondary">No incidents recorded.</p>
-                ) : (
-                  incidents.map((inc) => (
-                    <div key={inc.id} className="rounded-[14px] bg-surface-outer p-3 text-xs">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold">{inc.title}</span>
-                        <StatusBadge status={inc.status} />
-                      </div>
-                      <div className="mt-1 text-ink-micro">
-                        {inc.details} · {timeAgo(inc.created_at)}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
+          </Field>
+        )}
+        <Field label="Send to">
+          {(id) => (
+            <select id={id} value={channel} onChange={(e) => setChannel(e.target.value)} className={inputCls}>
+              <option value="default">Default channel from Settings</option>
+              <option value="telegram">Telegram</option>
+              <option value="discord">Discord</option>
+              <option value="slack">Slack</option>
+              <option value="webhook">Webhook</option>
+            </select>
+          )}
+        </Field>
+        {channel !== 'default' && (
+          <div className="sm:col-span-2">
+            <Field label={channel === 'telegram' ? 'Bot token, a | sign, then the chat id' : 'Webhook address'} hint="Stored encrypted.">
+              {(id) => <input id={id} required autoComplete="off" spellCheck={false} value={channelTarget} onChange={(e) => setChannelTarget(e.target.value)} className={`${inputCls} font-mono`} />}
+            </Field>
           </div>
+        )}
+        <div className="sm:col-span-2">
+          <Field label="Name (optional)">{(id) => <input id={id} maxLength={120} value={name} onChange={(e) => setName(e.target.value)} placeholder={m?.label} className={inputCls} />}</Field>
         </div>
-      )}
-
-      {tab === 'maintenance' && (
-        <div className="space-y-5">
-          <form
-            onSubmit={createMaint}
-            className="flex flex-wrap items-center gap-3 rounded-[24px] border border-hairline bg-surface-outer p-5"
-          >
-            <CalendarClock className="h-4 w-4 text-vermilion" />
-            <input
-              required
-              value={mName}
-              onChange={(e) => setMName(e.target.value)}
-              placeholder="Maintenance description (e.g. Postgres minor upgrade)"
-              className="flex-1 rounded-[14px] bg-canvas px-4 py-2 text-xs"
-            />
-            <input
-              value={mMinutes}
-              onChange={(e) => setMMinutes(e.target.value)}
-              placeholder="Minutes"
-              className="w-24 rounded-[14px] bg-canvas px-3 py-2 font-mono text-xs"
-            />
-            <button
-              type="submit"
-              className="rounded-[14px] bg-vermilion px-4 py-2 text-xs font-semibold text-white transition hover:brightness-110"
-            >
-              Mute Alerts Now
-            </button>
-          </form>
-
-          <div className="rounded-[24px] border border-hairline bg-canvas p-5 space-y-2">
-            {windows.length === 0 ? (
-              <p className="text-xs text-ink-secondary">No maintenance windows scheduled.</p>
-            ) : (
-              windows.map((w) => (
-                <div
-                  key={w.id}
-                  className="flex items-center justify-between rounded-[14px] bg-surface-outer px-4 py-3 text-xs"
-                >
-                  <div>
-                    <div className="font-semibold">{w.name}</div>
-                    <div className="font-mono text-[11px] text-ink-micro">
-                      {new Date(w.starts_at).toLocaleString()} → {new Date(w.ends_at).toLocaleString()}
-                    </div>
-                  </div>
-                  <button
-                    onClick={async () => {
-                      await apiFetch(`/api/v1/maintenance/${w.id}`, { method: 'DELETE' })
-                      loadAll()
-                    }}
-                    className="text-ink-micro hover:text-vermilion"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              ))
-            )}
+        {error && (
+          <div className="sm:col-span-2">
+            <Notice tone="error">{error}</Notice>
           </div>
+        )}
+        <div className="flex flex-wrap justify-end gap-2 sm:col-span-2">
+          <button type="button" onClick={onClose} className={btnSecondary}>
+            Cancel
+          </button>
+          <button type="submit" disabled={busy} className={btnPrimary}>
+            {busy && <Spinner />} Add rule
+          </button>
         </div>
-      )}
+      </form>
+    </Modal>
+  )
+}
 
-      {tab === 'audit' && (
-        <div className="overflow-x-auto rounded-[24px] border border-hairline bg-canvas p-5">
-          <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
-            <Shield className="h-4 w-4 text-emerald" /> Immutable Operational Audit Trail
-          </div>
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-hairline text-ink-micro">
-              <tr>
-                <th className="py-2">Time</th>
-                <th className="py-2">Actor</th>
-                <th className="py-2">Action</th>
-                <th className="py-2">Resource</th>
-                <th className="py-2">Details</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-hairline font-mono">
-              {audits.map((a) => (
-                <tr key={a.id}>
-                  <td className="py-2 text-ink-micro">{timeAgo(a.created_at)}</td>
-                  <td className="py-2">{a.user_email}</td>
-                  <td className="py-2 font-semibold text-vermilion">{a.action}</td>
-                  <td className="py-2">
-                    {a.resource_type}:{a.resource_id.slice(0, 14)}
-                  </td>
-                  <td className="max-w-[320px] truncate py-2 text-ink-secondary">{a.details}</td>
-                </tr>
+function Mute({ nodes, canManage }: { nodes: VPSNode[]; canManage: boolean }) {
+  const [windows, setWindows] = useState<MaintenanceWindow[] | null>(null)
+  const [reason, setReason] = useState('')
+  const [minutes, setMinutes] = useState('60')
+  const [target, setTarget] = useState('')
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
+
+  const load = useCallback(async () => setWindows((await apiFetch<{ items: MaintenanceWindow[] | null }>('/api/v1/maintenance')).items || []), [])
+  useEffect(() => {
+    load().catch((err) => setError(err.message))
+  }, [load])
+
+  const run = async (id: string, path: string, init: RequestInit) => {
+    setBusy(id)
+    setError('')
+    try {
+      await apiFetch(path, init)
+      await load()
+      return true
+    } catch (err: any) {
+      setError(err.message)
+      return false
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const now = Date.now()
+  return (
+    <div className="space-y-4">
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault()
+          if (await run('new', '/api/v1/maintenance', { method: 'POST', body: JSON.stringify({ name: reason, minutes: Number(minutes), target_type: target ? 'vps_node' : '', target_id: target }) })) setReason('')
+        }}
+        className={`${cardCls} grid grid-cols-1 items-end gap-4 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_auto]`}
+      >
+        <Field label="Reason">{(id) => <input id={id} required maxLength={200} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Database upgrade" className={inputCls} />}</Field>
+        <Field label="Which alerts">
+          {(id) => (
+            <select id={id} value={target} onChange={(e) => setTarget(e.target.value)} className={inputCls}>
+              <option value="">All alerts</option>
+              {nodes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  About {n.name}
+                </option>
               ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+            </select>
+          )}
+        </Field>
+        <Field label="For how long">
+          {(id) => (
+            <select id={id} value={minutes} onChange={(e) => setMinutes(e.target.value)} className={inputCls}>
+              <option value="30">30 minutes</option>
+              <option value="60">1 hour</option>
+              <option value="120">2 hours</option>
+              <option value="480">8 hours</option>
+              <option value="1440">1 day</option>
+              <option value="10080">7 days</option>
+            </select>
+          )}
+        </Field>
+        <button type="submit" disabled={busy !== ''} className={btnPrimary}>
+          {busy === 'new' ? <Spinner /> : <BellOff className="h-4 w-4" aria-hidden="true" />} Mute now
+        </button>
+      </form>
+      {error && <Notice tone="error">{error}</Notice>}
+      <section className={cardCls} aria-label="Mute periods">
+        {windows?.length === 0 && <p className="text-sm text-ink-secondary">Alerts have never been muted.</p>}
+        <ul className="divide-y divide-hairline">
+          {(windows || []).map((w) => {
+            const live = new Date(w.starts_at).getTime() <= now && new Date(w.ends_at).getTime() >= now
+            return (
+              <li key={w.id} className="flex flex-wrap items-center gap-3 py-2.5">
+                <div className="min-w-0 flex-1 basis-60">
+                  <p className="break-words text-sm font-semibold">{w.name}</p>
+                  <p className="text-xs text-ink-secondary">
+                    {w.target_id === '*' ? 'All alerts' : nodes.find((n) => n.id === w.target_id)?.name || w.target_id}, {new Date(w.starts_at).toLocaleString()} to {new Date(w.ends_at).toLocaleString()}, by {w.created_by}
+                  </p>
+                </div>
+                {live && <span className="rounded-full bg-warn-soft px-2.5 py-1 text-xs font-semibold text-warn-ink">Muted now</span>}
+                {canManage && (
+                  <button disabled={busy !== ''} onClick={() => void run(w.id, `/api/v1/maintenance/${w.id}`, { method: 'DELETE' })} aria-label={`${live ? 'End' : 'Delete'} ${w.name}`} className={btnSecondary}>
+                    {live ? 'End now' : 'Delete'}
+                  </button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      </section>
     </div>
+  )
+}
+
+function csvCell(v: string): string {
+  // A leading = + - or @ would run as a formula in a spreadsheet.
+  const safe = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v
+  return `"${safe.replace(/"/g, '""')}"`
+}
+
+function Audit() {
+  const [items, setItems] = useState<AuditLog[] | null>(null)
+  const [query, setQuery] = useState('')
+  const [limit, setLimit] = useState(100)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    apiFetch<{ items: AuditLog[] | null }>(`/api/v1/audit-logs?limit=${limit}`)
+      .then((r) => active && setItems(r.items || []))
+      .catch((err) => active && setError(err.message))
+    return () => {
+      active = false
+    }
+  }, [limit])
+
+  const q = query.toLowerCase()
+  const shown = (items || []).filter((a) => !q || `${a.user_email} ${a.action} ${a.resource_type} ${a.resource_id} ${a.details} ${a.ip_addr}`.toLowerCase().includes(q))
+
+  const download = () => {
+    const rows = [['time', 'who', 'address', 'action', 'resource', 'details'], ...shown.map((a) => [a.created_at, a.user_email, a.ip_addr, a.action, `${a.resource_type}:${a.resource_id}`, a.details])]
+    const url = URL.createObjectURL(new Blob([rows.map((r) => r.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `nodos-audit-${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  return (
+    <section className={`${cardCls} space-y-3`} aria-label="Audit log">
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="min-w-0 flex-1 basis-60 sm:max-w-sm">
+          <Field label="Find">{(id) => <input id={id} type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Person, action, address" className={inputCls} />}</Field>
+        </div>
+        <button onClick={download} disabled={shown.length === 0} className={btnSecondary}>
+          <Download className="h-4 w-4" aria-hidden="true" /> Download CSV
+        </button>
+      </div>
+      {error && <Notice tone="error">{error}</Notice>}
+      {items && shown.length === 0 && <p className="text-sm text-ink-secondary">Nothing matches.</p>}
+      <ul className="divide-y divide-hairline">
+        {shown.map((a) => (
+          <li key={a.id} className="grid grid-cols-1 gap-x-4 gap-y-0.5 py-2.5 text-sm md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.2fr)_minmax(0,2.4fr)]">
+            <span className="text-xs text-ink-secondary">
+              <time dateTime={a.created_at}>{new Date(a.created_at).toLocaleString()}</time>
+              {a.ip_addr && <span className="block font-mono">{a.ip_addr}</span>}
+            </span>
+            <span className="min-w-0">
+              <span className="block break-all font-mono text-xs font-semibold">{a.action}</span>
+              <span className="block break-all text-xs text-ink-secondary">{a.user_email}</span>
+            </span>
+            <span className="min-w-0 break-words">{a.details}</span>
+          </li>
+        ))}
+      </ul>
+      {items && items.length >= limit && limit < 500 && (
+        <button onClick={() => setLimit(500)} className={btnSecondary}>
+          Load the last 500
+        </button>
+      )}
+    </section>
   )
 }

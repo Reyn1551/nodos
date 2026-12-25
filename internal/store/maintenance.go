@@ -82,11 +82,20 @@ func DefaultAlertRulesV2() []AlertRule {
 	}
 }
 
-const seedAlertRulesV2Key = "seed.alert_rules.v2"
-
 // SeedAlertRulesV2 adds the v2 default rules once; deleting one later keeps it deleted.
 func (s *Store) SeedAlertRulesV2(ctx context.Context) error {
-	if _, done, err := s.GetSetting(ctx, seedAlertRulesV2Key); err != nil || done {
+	return s.seedAlertRulesOnce(ctx, "seed.alert_rules.v2", DefaultAlertRulesV2())
+}
+
+// SeedAlertRulesV3 adds the security rule once.
+func (s *Store) SeedAlertRulesV3(ctx context.Context) error {
+	return s.seedAlertRulesOnce(ctx, "seed.alert_rules.v3", []AlertRule{
+		{Name: "Critical Server Security Finding", MetricType: "host_security", Threshold: 1, DurationSec: 0, CooldownSec: 604800},
+	})
+}
+
+func (s *Store) seedAlertRulesOnce(ctx context.Context, doneKey string, rules []AlertRule) error {
+	if _, done, err := s.GetSetting(ctx, doneKey); err != nil || done {
 		return err
 	}
 	existing, err := s.ListAlertRules(ctx)
@@ -97,7 +106,7 @@ func (s *Store) SeedAlertRulesV2(ctx context.Context) error {
 	for _, r := range existing {
 		have[r.MetricType] = true
 	}
-	for _, r := range DefaultAlertRulesV2() {
+	for _, r := range rules {
 		if have[r.MetricType] {
 			continue
 		}
@@ -108,5 +117,5 @@ func (s *Store) SeedAlertRulesV2(ctx context.Context) error {
 			return err
 		}
 	}
-	return s.SetSetting(ctx, seedAlertRulesV2Key, time.Now().UTC().Format(time.RFC3339))
+	return s.SetSetting(ctx, doneKey, time.Now().UTC().Format(time.RFC3339))
 }

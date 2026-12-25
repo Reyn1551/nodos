@@ -95,16 +95,16 @@ export function DeployPanel({ project, deployments, onChanged }: DeployPanelProp
   }
 
   return (
-    <div className="mt-6 space-y-5">
+    <div className="space-y-4">
       {!deployable && (
         <div className="rounded-[16px] border border-warn-line bg-warn-soft px-4 py-3 text-sm text-warn-ink">
           {project.project_type === 'static'
             ? 'Static projects are deployed by their hosting provider. Nodos only monitors them.'
-            : 'Set the VPS and the docker-compose.yml path in Project Settings before deploying.'}
+            : 'Set the VPS and the docker-compose.yml path on the Settings tab before deploying.'}
         </div>
       )}
 
-      <form onSubmit={deploy} className="grid gap-3 rounded-[24px] bg-canvas p-5 md:grid-cols-[1fr_1fr_auto]">
+      <form onSubmit={deploy} className="grid grid-cols-1 gap-3 rounded-[24px] bg-canvas p-5 md:grid-cols-[1fr_1fr_auto]">
         <div>
           <label htmlFor="dp-branch" className="text-xs font-medium text-ink-secondary">
             Branch
@@ -135,7 +135,7 @@ export function DeployPanel({ project, deployments, onChanged }: DeployPanelProp
           <button
             type="submit"
             disabled={!deployable || running || commitBad}
-            className={`inline-flex min-h-11 items-center gap-2 rounded-[12px] bg-vermilion px-5 text-sm font-semibold text-white transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 ${focusRing}`}
+            className={`inline-flex min-h-11 items-center gap-2 rounded-[12px] bg-vermilion px-5 text-sm font-semibold text-white transition hover:brightness-90 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 ${focusRing}`}
           >
             {running ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Rocket className="h-4 w-4" aria-hidden="true" />}
             {running ? 'Deploying' : 'Deploy'}
@@ -152,7 +152,7 @@ export function DeployPanel({ project, deployments, onChanged }: DeployPanelProp
           </button>
         </div>
         <p className="text-xs text-ink-secondary md:col-span-3">
-          After the deploy, Nodos checks {project.app_url || 'the app URL (set it in Project Settings)'} and rolls back to the previous commit by itself if
+          After the deploy, Nodos checks {project.app_url || 'the app URL (set it on the Settings tab)'} and rolls back to the previous commit by itself if
           the app does not answer. You get a message on your notification channel either way.
         </p>
       </form>
@@ -189,7 +189,7 @@ export function DeployPanel({ project, deployments, onChanged }: DeployPanelProp
                     <StatusBadge status={d.status} />
                     <span className="font-mono font-semibold">{short(d.commit_sha) || 'unknown commit'}</span>
                     {d.kind && d.kind !== 'deploy' && <span className="rounded-full bg-surface-tile px-2 py-0.5 text-xs text-ink-secondary">{d.kind}</span>}
-                    {d.commit_sha && d.commit_sha === project.active_commit && <span className="text-xs font-semibold text-emerald">live</span>}
+                    {d.commit_sha && d.commit_sha === project.active_commit && <span className="text-xs font-semibold text-ok">live now</span>}
                     <span className="text-xs text-ink-micro">
                       by {d.triggered_by} · {timeAgo(d.created_at)}
                     </span>

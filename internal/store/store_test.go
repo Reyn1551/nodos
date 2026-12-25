@@ -116,14 +116,14 @@ func TestSaveMetricsBatchPartialUpdateAndPrune(t *testing.T) {
 		t.Fatalf("expected 0 containers after empty slice update, got %d", len(ctrsAfterClear))
 	}
 
-	if err := st.PruneExpiredMetrics(ctx); err != nil {
+	if err := st.PruneExpiredMetrics(ctx, 0); err != nil {
 		t.Fatalf("prune expired metrics: %v", err)
 	}
-	pts, err := st.GetNodeMetrics(ctx, node.ID, now.Add(-30*24*time.Hour), 100)
-	if err != nil {
-		t.Fatalf("get node metrics: %v", err)
+	var rows int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM node_metrics WHERE node_id = ?`, node.ID).Scan(&rows); err != nil {
+		t.Fatalf("count node metrics: %v", err)
 	}
-	if len(pts) != 2 {
-		t.Fatalf("expected 2 recent metric rows remaining after pruning 8d-old row, got %d", len(pts))
+	if rows != 2 {
+		t.Fatalf("expected 2 recent metric rows remaining after pruning 8d-old row, got %d", rows)
 	}
 }

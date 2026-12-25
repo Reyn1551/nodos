@@ -118,7 +118,7 @@ func SampleCronJobs(ctx context.Context) []protocol.CronJob {
 		for _, dir := range []string{"/var/spool/cron/crontabs", "/var/spool/cron"} {
 			p := filepath.Join(dir, username)
 			if raw, err := os.ReadFile(p); err == nil {
-				jobs = append(jobs, parseCrontab(string(raw), username, p)...)
+				jobs = append(jobs, parseCrontab(string(raw), username, p, false)...)
 				spoolHandled = true
 				break
 			} else if errors.Is(err, os.ErrNotExist) && os.Geteuid() == 0 {
@@ -134,26 +134,29 @@ func SampleCronJobs(ctx context.Context) []protocol.CronJob {
 		cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		if out, err := exec.CommandContext(cmdCtx, "crontab", "-l").Output(); err == nil {
-			jobs = append(jobs, parseCrontab(string(out), "current-user", "crontab -l")...)
+			jobs = append(jobs, parseCrontab(string(out), "current-user", "crontab -l", false)...)
 		}
 	}
 
-	// Read /etc/cron.d/*
-	if entries, err := os.ReadDir("/etc/cron.d"); err == nil {
+	// System crontabs name the user in the sixth field.
+	if raw, err := os.ReadFile(hostPath("/etc/crontab")); err == nil {
+		jobs = append(jobs, parseCrontab(string(raw), "", "/etc/crontab", true)...)
+	}
+	if entries, err := os.ReadDir(hostPath("/etc/cron.d")); err == nil {
 		for _, e := range entries {
 			if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 				continue
 			}
 			p := filepath.Join("/etc/cron.d", e.Name())
-			if raw, err := os.ReadFile(p); err == nil {
-				jobs = append(jobs, parseCrontab(string(raw), "system", p)...)
+			if raw, err := os.ReadFile(hostPath(p)); err == nil {
+				jobs = append(jobs, parseCrontab(string(raw), "", p, true)...)
 			}
 		}
 	}
 	return jobs
 }
 
-func parseCrontab(raw, defaultUser, source string) []protocol.CronJob {
+func parseCrontab(raw, defaultUser, source string, hasUserField bool) []protocol.CronJob {
 	out := make([]protocol.CronJob, 0)
 	sc := bufio.NewScanner(strings.NewReader(raw))
 	for sc.Scan() {
@@ -162,25 +165,24 @@ func parseCrontab(raw, defaultUser, source string) []protocol.CronJob {
 			continue
 		}
 		fields := strings.Fields(line)
-		if strings.HasPrefix(line, "@") && len(fields) >= 2 {
-			out = append(out, protocol.CronJob{
-				User:     defaultUser,
-				Schedule: fields[0],
-				Command:  strings.Join(fields[1:], " "),
-				Source:   source,
-			})
-			continue
+		n := 5 // schedule fields
+		if strings.HasPrefix(line, "@") {
+			n = 1
 		}
-		if len(fields) >= 6 {
-			sched := strings.Join(fields[:5], " ")
-			cmd := strings.Join(fields[5:], " ")
-			out = append(out, protocol.CronJob{
-				User:     defaultUser,
-				Schedule: sched,
-				Command:  cmd,
-				Source:   source,
-			})
+		runAs := defaultUser
+		if hasUserField && len(fields) > n {
+			runAs = fields[n]
+			fields = append(fields[:n:n], fields[n+1:]...)
 		}
+		if len(fields) <= n || (n == 5 && !strings.ContainsAny(fields[0][:1], "0123456789*")) {
+			continue // not a job, for example MAILTO="a b c d e f"
+		}
+		out = append(out, protocol.CronJob{
+			User:     runAs,
+			Schedule: strings.Join(fields[:n], " "),
+			Command:  strings.Join(fields[n:], " "),
+			Source:   source,
+		})
 	}
 	return out
 }

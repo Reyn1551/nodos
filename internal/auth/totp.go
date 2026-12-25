@@ -67,23 +67,84 @@ func GenerateTOTPCode(secret string, at time.Time) (string, error) {
 
 // VerifyTOTPCode validates a 6-digit TOTP code with a +/-1 step (30s) clock skew window.
 func VerifyTOTPCode(secret, code string, now time.Time) bool {
+	_, ok := VerifyTOTPStep(secret, code, now)
+	return ok
+}
+
+// VerifyTOTPStep is VerifyTOTPCode that also returns which 30-second step matched, so a caller can
+// refuse a code that was already used.
+func VerifyTOTPStep(secret, code string, now time.Time) (step int64, ok bool) {
 	trimmed := strings.TrimSpace(code)
-	if len(trimmed) != totpDigits {
+	if !IsTOTPFormat(trimmed) {
+		return 0, false
+	}
+	for _, delta := range []time.Duration{-totpPeriod * time.Second, 0, totpPeriod * time.Second} {
+		at := now.Add(delta)
+		expected, err := GenerateTOTPCode(secret, at)
+		if err != nil {
+			return 0, false
+		}
+		if subtle.ConstantTimeCompare([]byte(trimmed), []byte(expected)) == 1 {
+			return at.Unix() / totpPeriod, true
+		}
+	}
+	return 0, false
+}
+
+// IsTOTPFormat reports whether code looks like an authenticator code (six digits).
+func IsTOTPFormat(code string) bool {
+	if len(code) != totpDigits {
 		return false
 	}
-	for _, ch := range trimmed {
+	for _, ch := range code {
 		if ch < '0' || ch > '9' {
 			return false
 		}
 	}
-	for _, delta := range []time.Duration{-totpPeriod * time.Second, 0, totpPeriod * time.Second} {
-		expected, err := GenerateTOTPCode(secret, now.Add(delta))
-		if err != nil {
-			return false
+	return true
+}
+
+const recoveryAlphabet = "abcdefghjkmnpqrstuvwxyz23456789" // no look-alikes (i l o 0 1)
+
+// GenerateRecoveryCodes returns n one-time codes shaped like "abcde-fghjk".
+func GenerateRecoveryCodes(n int) ([]string, error) {
+	out := make([]string, 0, n)
+	for len(out) < n {
+		var b strings.Builder
+		for b.Len() < 11 {
+			if b.Len() == 5 {
+				b.WriteByte('-')
+				continue
+			}
+			var r [1]byte
+			if _, err := rand.Read(r[:]); err != nil {
+				return nil, err
+			}
+			// Rejection sampling keeps every character equally likely.
+			if limit := 256 - 256%len(recoveryAlphabet); int(r[0]) < limit {
+				b.WriteByte(recoveryAlphabet[int(r[0])%len(recoveryAlphabet)])
+			}
 		}
-		if subtle.ConstantTimeCompare([]byte(trimmed), []byte(expected)) == 1 {
-			return true
+		out = append(out, b.String())
+	}
+	return out, nil
+}
+
+// NormalizeRecoveryCode accepts a code typed with any case, spaces, or without the dash.
+// It returns "" when the input cannot be a recovery code.
+func NormalizeRecoveryCode(code string) string {
+	var b strings.Builder
+	for _, ch := range strings.ToLower(code) {
+		switch {
+		case ch == '-' || ch == ' ':
+		case strings.ContainsRune(recoveryAlphabet, ch):
+			b.WriteRune(ch)
+		default:
+			return ""
 		}
 	}
-	return false
+	if b.Len() != 10 {
+		return ""
+	}
+	return b.String()[:5] + "-" + b.String()[5:]
 }

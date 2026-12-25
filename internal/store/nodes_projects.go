@@ -17,16 +17,16 @@ import (
 
 func (s *Store) GetNode(ctx context.Context, id string) (*VPSNode, error) {
 	var n VPSNode
-	var specRaw, metricsRaw, procRaw, sysRaw, cronRaw, updRaw string
+	var specRaw, metricsRaw, procRaw, sysRaw, cronRaw, updRaw, secRaw string
 	var lastSeen sql.NullTime
 
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, name, hostname, agent_version, spec_json, status, docker_status, systemd_status,
-		        latest_metrics_json, processes_json, systemd_json, cron_json, updates_json, last_seen_at, created_at,
+		        latest_metrics_json, processes_json, systemd_json, cron_json, updates_json, security_json, last_seen_at, created_at,
 		        (SELECT COUNT(*) FROM containers c WHERE c.node_id = vps_nodes.id)
 		 FROM vps_nodes WHERE id = ?`, id,
 	).Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &specRaw, &n.Status, &n.DockerStatus, &n.SystemdStatus,
-		&metricsRaw, &procRaw, &sysRaw, &cronRaw, &updRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt)
+		&metricsRaw, &procRaw, &sysRaw, &cronRaw, &updRaw, &secRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt)
 	if err != nil {
 		return nil, err
 	}
@@ -45,13 +45,14 @@ func (s *Store) GetNode(ctx context.Context, id string) (*VPSNode, error) {
 	_ = json.Unmarshal([]byte(sysRaw), &n.SystemdUnits)
 	_ = json.Unmarshal([]byte(cronRaw), &n.CronJobs)
 	n.Updates = decodeUpdates(updRaw)
+	n.Security = decodeHostSecurity(secRaw)
 	return &n, nil
 }
 
 func (s *Store) ListNodes(ctx context.Context) ([]VPSNode, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, name, hostname, agent_version, spec_json, status, docker_status, systemd_status,
-		        latest_metrics_json, systemd_json, updates_json, last_seen_at, created_at,
+		        latest_metrics_json, systemd_json, updates_json, security_json, last_seen_at, created_at,
 		        (SELECT COUNT(*) FROM containers c WHERE c.node_id = vps_nodes.id)
 		 FROM vps_nodes ORDER BY created_at DESC`,
 	)
@@ -63,10 +64,10 @@ func (s *Store) ListNodes(ctx context.Context) ([]VPSNode, error) {
 	out := make([]VPSNode, 0)
 	for rows.Next() {
 		var n VPSNode
-		var specRaw, metricsRaw, sysRaw, updRaw string
+		var specRaw, metricsRaw, sysRaw, updRaw, secRaw string
 		var lastSeen sql.NullTime
 		if err := rows.Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &specRaw, &n.Status, &n.DockerStatus, &n.SystemdStatus,
-			&metricsRaw, &sysRaw, &updRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt); err != nil {
+			&metricsRaw, &sysRaw, &updRaw, &secRaw, &lastSeen, &n.CreatedAt, &n.ContainersCnt); err != nil {
 			return nil, err
 		}
 		if lastSeen.Valid {
@@ -82,6 +83,7 @@ func (s *Store) ListNodes(ctx context.Context) ([]VPSNode, error) {
 		}
 		_ = json.Unmarshal([]byte(sysRaw), &n.SystemdUnits)
 		n.Updates = decodeUpdates(updRaw)
+		n.Security = decodeHostSecurity(secRaw)
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -200,9 +202,9 @@ func (s *Store) SaveMetricsBatch(ctx context.Context, nodeID string, batch proto
 				}
 			}
 			_, err := tx.ExecContext(ctx,
-				`INSERT INTO containers (id, node_id, container_id, name, image, state, status, ports, cpu_pct, mem_used_mb, mem_limit_mb, net_rx_bps, net_tx_bps, restarts, project_id, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				uuid.NewString(), nodeID, c.ID, cleanName, c.Image, c.State, c.Status, c.Ports, c.CPUPct, c.MemUsedMB, c.MemLimit, c.NetRxBps, c.NetTxBps, c.Restarts, pid, now,
+				`INSERT INTO containers (id, node_id, container_id, name, image, state, status, ports, cpu_pct, mem_used_mb, mem_limit_mb, net_rx_bps, net_tx_bps, restarts, project_id, security_json, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				uuid.NewString(), nodeID, c.ID, cleanName, c.Image, c.State, c.Status, c.Ports, c.CPUPct, c.MemUsedMB, c.MemLimit, c.NetRxBps, c.NetTxBps, c.Restarts, pid, encodeContainerSecurity(c.Security), now,
 			)
 			if err != nil {
 				return err
@@ -213,33 +215,75 @@ func (s *Store) SaveMetricsBatch(ctx context.Context, nodeID string, batch proto
 	return tx.Commit()
 }
 
-func (s *Store) GetNodeMetrics(ctx context.Context, nodeID string, since time.Time, limit int) ([]NodeMetricPoint, error) {
-	if limit <= 0 || limit > 1000 {
-		limit = 240
+func encodeContainerSecurity(cs *protocol.ContainerSecurity) string {
+	if cs == nil {
+		return ""
 	}
+	return mustJSON(cs)
+}
+
+// GetNodeMetrics returns the whole period since the given time in at most maxPoints averaged buckets,
+// oldest first. CPUMaxPct keeps the peak of each bucket, so short spikes stay visible on long ranges.
+func (s *Store) GetNodeMetrics(ctx context.Context, nodeID string, since time.Time, maxPoints int) ([]NodeMetricPoint, error) {
+	if maxPoints <= 0 || maxPoints > 1000 {
+		maxPoints = 240
+	}
+	since = since.UTC()
+	width := time.Since(since)/time.Duration(maxPoints) + 1
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT time, node_id, cpu_pct, mem_used_bytes, mem_total_bytes, disk_used_pct, net_rx_bps, net_tx_bps, load_1m
-		 FROM node_metrics WHERE node_id = ? AND time >= ? ORDER BY time ASC LIMIT ?`,
-		nodeID, since, limit,
+		`SELECT time, cpu_pct, mem_used_bytes, mem_total_bytes, disk_used_pct, net_rx_bps, net_tx_bps, load_1m
+		 FROM node_metrics WHERE node_id = ? AND time >= ? ORDER BY time ASC`,
+		nodeID, since,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]NodeMetricPoint, 0)
+
+	out := make([]NodeMetricPoint, 0, maxPoints)
+	var sum NodeMetricPoint
+	var memSum float64
+	count, current := 0, int64(-1)
+	flush := func() {
+		if count == 0 {
+			return
+		}
+		n := float64(count)
+		sum.CPUPct /= n
+		sum.DiskUsedPct /= n
+		sum.NetRxBps /= n
+		sum.NetTxBps /= n
+		sum.Load1m /= n
+		sum.MemUsedBytes = uint64(memSum / n)
+		out = append(out, sum)
+	}
 	for rows.Next() {
 		var pt NodeMetricPoint
-		if err := rows.Scan(&pt.Time, &pt.NodeID, &pt.CPUPct, &pt.MemUsedBytes, &pt.MemTotal, &pt.DiskUsedPct, &pt.NetRxBps, &pt.NetTxBps, &pt.Load1m); err != nil {
+		if err := rows.Scan(&pt.Time, &pt.CPUPct, &pt.MemUsedBytes, &pt.MemTotal, &pt.DiskUsedPct, &pt.NetRxBps, &pt.NetTxBps, &pt.Load1m); err != nil {
 			return nil, err
 		}
-		out = append(out, pt)
+		if b := int64(pt.Time.Sub(since) / width); b != current {
+			flush()
+			current, count, memSum = b, 0, 0
+			sum = NodeMetricPoint{NodeID: nodeID}
+		}
+		count++
+		sum.Time, sum.MemTotal = pt.Time, pt.MemTotal
+		sum.CPUPct += pt.CPUPct
+		sum.DiskUsedPct += pt.DiskUsedPct
+		sum.NetRxBps += pt.NetRxBps
+		sum.NetTxBps += pt.NetTxBps
+		sum.Load1m += pt.Load1m
+		memSum += float64(pt.MemUsedBytes)
+		sum.CPUMaxPct = max(sum.CPUMaxPct, pt.CPUPct)
 	}
+	flush()
 	return out, rows.Err()
 }
 
 func (s *Store) ListContainers(ctx context.Context, nodeID string) ([]ContainerRecord, error) {
 	q := `SELECT c.id, c.node_id, COALESCE(n.name, ''), c.container_id, c.name, c.image, c.state, c.status, c.ports,
-	             c.cpu_pct, c.mem_used_mb, c.mem_limit_mb, c.net_rx_bps, c.net_tx_bps, c.restarts, c.project_id, c.updated_at
+	             c.cpu_pct, c.mem_used_mb, c.mem_limit_mb, c.net_rx_bps, c.net_tx_bps, c.restarts, c.project_id, c.security_json, c.updated_at
 	      FROM containers c LEFT JOIN vps_nodes n ON n.id = c.node_id`
 	var rows *sql.Rows
 	var err error
@@ -255,9 +299,16 @@ func (s *Store) ListContainers(ctx context.Context, nodeID string) ([]ContainerR
 	out := make([]ContainerRecord, 0)
 	for rows.Next() {
 		var c ContainerRecord
+		var secRaw string
 		if err := rows.Scan(&c.ID, &c.NodeID, &c.NodeName, &c.ContainerID, &c.Name, &c.Image, &c.State, &c.Status, &c.Ports,
-			&c.CPUPct, &c.MemUsedMB, &c.MemLimitMB, &c.NetRxBps, &c.NetTxBps, &c.Restarts, &c.ProjectID, &c.UpdatedAt); err != nil {
+			&c.CPUPct, &c.MemUsedMB, &c.MemLimitMB, &c.NetRxBps, &c.NetTxBps, &c.Restarts, &c.ProjectID, &secRaw, &c.UpdatedAt); err != nil {
 			return nil, err
+		}
+		if secRaw != "" {
+			var cs protocol.ContainerSecurity
+			if json.Unmarshal([]byte(secRaw), &cs) == nil {
+				c.Security = &cs
+			}
 		}
 		out = append(out, c)
 	}
@@ -417,10 +468,10 @@ func normalizeProjectType(raw string) string {
 	return "vps"
 }
 
-func (s *Store) UpdateProjectSettings(ctx context.Context, id, projectType, appURL, composePath, repoURL string, nodeIDs, containers []string) (*Project, error) {
+func (s *Store) UpdateProjectSettings(ctx context.Context, id, name, projectType, appURL, composePath, repoURL string, nodeIDs, containers []string) (*Project, error) {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE projects SET project_type = ?, app_url = ?, compose_path = ?, repo_url = ?, node_ids_json = ?, containers_json = ? WHERE id = ?`,
-		normalizeProjectType(projectType), appURL, composePath, repoURL, mustJSON(nodeIDs), mustJSON(containers), id,
+		`UPDATE projects SET name = ?, project_type = ?, app_url = ?, compose_path = ?, repo_url = ?, node_ids_json = ?, containers_json = ? WHERE id = ?`,
+		name, normalizeProjectType(projectType), appURL, composePath, repoURL, mustJSON(nodeIDs), mustJSON(containers), id,
 	)
 	if err != nil {
 		return nil, err
@@ -599,6 +650,12 @@ func (s *Store) SaveProjectAudit(ctx context.Context, id string, score int, audi
 	return err
 }
 
+// UpdateProjectAuditReport replaces the stored report without changing when the audit ran.
+func (s *Store) UpdateProjectAuditReport(ctx context.Context, id string, score int, auditJSON string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE projects SET health_score = ?, last_audit_json = ? WHERE id = ?`, score, auditJSON, id)
+	return err
+}
+
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, id)
 	return err
@@ -751,6 +808,14 @@ func (s *Store) UpsertSecret(ctx context.Context, vault *crypto.Vault, projectID
 		uuid.NewString(), projectID, env, strings.TrimSpace(keyName), enc, updatedBy, now,
 	)
 	return err
+}
+
+// DeleteSecret removes one secret of a project and returns its key name. It returns sql.ErrNoRows when
+// the project has no such secret.
+func (s *Store) DeleteSecret(ctx context.Context, projectID, id string) (string, error) {
+	var keyName string
+	err := s.db.QueryRowContext(ctx, `DELETE FROM secrets WHERE id = ? AND project_id = ? RETURNING key_name`, id, projectID).Scan(&keyName)
+	return keyName, err
 }
 
 func (s *Store) ListSecrets(ctx context.Context, vault *crypto.Vault, projectID string, reveal bool) ([]SecretEntry, error) {
@@ -981,8 +1046,10 @@ func (s *Store) GetOverviewStats(ctx context.Context, rangeParam string) (*Overv
 	}
 
 	for _, ep := range eps {
-		if ep.Status == "healthy" {
-			stats.EndpointsHealthy++
+		if ep.Paused {
+			stats.EndpointsTotal--
+		} else if ep.Status == "healthy" || ep.Status == "degraded" {
+			stats.EndpointsHealthy++ // slow still counts as up
 		}
 	}
 

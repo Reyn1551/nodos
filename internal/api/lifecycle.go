@@ -23,6 +23,9 @@ func (s *Server) Start(ctx context.Context) {
 	if err := s.store.SeedAlertRulesV2(ctx); err != nil {
 		s.log.Warn("could not seed maintenance alert rules", "err", err)
 	}
+	if err := s.store.SeedAlertRulesV3(ctx); err != nil {
+		s.log.Warn("could not seed security alert rules", "err", err)
+	}
 	s.sealLegacyRuleTargets(ctx)
 	s.refreshWeakAdminFlag(ctx)
 
@@ -32,8 +35,8 @@ func (s *Server) Start(ctx context.Context) {
 
 	go s.notifier.Run(ctx)
 	go s.evaluator.Run(ctx)
-	go monitor.StartSyntheticChecker(ctx, s.store, s.log)
-	go monitor.StartRetentionWorker(ctx, s.store, s.log)
+	go s.checker.Run(ctx)
+	go monitor.StartRetentionWorker(ctx, s.store, s.auditLogDays, s.log)
 	go s.runEveryMinute(ctx, "backup scheduler", s.runScheduledBackups)
 	go s.runEveryMinute(ctx, "maintenance scheduler", s.runMaintenanceSchedules)
 }

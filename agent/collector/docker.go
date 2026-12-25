@@ -9,10 +9,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/reynboo/nodos/internal/protocol"
@@ -23,6 +25,15 @@ import (
 type DockerCollector struct {
 	socketPath string
 	client     *http.Client
+
+	mu   sync.Mutex
+	prev map[string]containerSample // last usage counters per container, for rates
+}
+
+type containerSample struct {
+	at               time.Time
+	cpu, system      uint64
+	rxBytes, txBytes uint64
 }
 
 func NewDockerCollector(socketPath string) *DockerCollector {
@@ -38,6 +49,7 @@ func NewDockerCollector(socketPath string) *DockerCollector {
 	return &DockerCollector{
 		socketPath: socketPath,
 		client:     &http.Client{Transport: tr, Timeout: 6 * time.Second},
+		prev:       map[string]containerSample{},
 	}
 }
 
@@ -48,12 +60,7 @@ type rawDockerContainer struct {
 	State  string            `json:"State"`
 	Status string            `json:"Status"`
 	Labels map[string]string `json:"Labels"`
-	Ports  []struct {
-		IP          string `json:"IP"`
-		PrivatePort int    `json:"PrivatePort"`
-		PublicPort  int    `json:"PublicPort"`
-		Type        string `json:"Type"`
-	} `json:"Ports"`
+	Ports  []rawDockerPort   `json:"Ports"`
 }
 
 type rawDockerStats struct {
@@ -64,16 +71,29 @@ type rawDockerStats struct {
 		SystemCPUUsage uint64 `json:"system_cpu_usage"`
 		OnlineCPUs     int    `json:"online_cpus"`
 	} `json:"cpu_stats"`
-	PreCPUStats struct {
-		CPUUsage struct {
-			TotalUsage uint64 `json:"total_usage"`
-		} `json:"cpu_usage"`
-		SystemCPUUsage uint64 `json:"system_cpu_usage"`
-	} `json:"precpu_stats"`
 	MemoryStats struct {
-		Usage uint64 `json:"usage"`
-		Limit uint64 `json:"limit"`
+		Usage uint64            `json:"usage"`
+		Stats map[string]uint64 `json:"stats"`
 	} `json:"memory_stats"`
+	Networks map[string]struct {
+		RxBytes uint64 `json:"rx_bytes"`
+		TxBytes uint64 `json:"tx_bytes"`
+	} `json:"networks"`
+}
+
+type rawDockerInspect struct {
+	RestartCount int `json:"RestartCount"`
+	State        struct {
+		OOMKilled bool `json:"OOMKilled"`
+	} `json:"State"`
+	HostConfig struct {
+		Memory     int64    `json:"Memory"`
+		Privileged bool     `json:"Privileged"`
+		CapAdd     []string `json:"CapAdd"`
+	} `json:"HostConfig"`
+	Mounts []struct {
+		Source string `json:"Source"`
+	} `json:"Mounts"`
 }
 
 func (d *DockerCollector) ListContainers(ctx context.Context) ([]protocol.ContainerInfo, string) {
@@ -99,6 +119,7 @@ func (d *DockerCollector) ListContainers(ctx context.Context) ([]protocol.Contai
 	}
 
 	out := make([]protocol.ContainerInfo, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
 	for _, c := range raw {
 		shortID := c.ID
 		if len(shortID) > 12 {
@@ -108,62 +129,155 @@ func (d *DockerCollector) ListContainers(ctx context.Context) ([]protocol.Contai
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
-		var portParts []string
-		for _, p := range c.Ports {
-			if p.PublicPort > 0 {
-				portParts = append(portParts, fmt.Sprintf("%d->%d/%s", p.PublicPort, p.PrivatePort, p.Type))
-			} else {
-				portParts = append(portParts, fmt.Sprintf("%d/%s", p.PrivatePort, p.Type))
-			}
-		}
+		ports, publicPorts := describePorts(c.Ports)
 		info := protocol.ContainerInfo{
 			ID:     shortID,
 			Name:   name,
 			Image:  c.Image,
 			State:  c.State,
 			Status: c.Status,
-			Ports:  strings.Join(portParts, ", "),
+			Ports:  ports,
 			Labels: c.Labels,
 		}
-		if strings.EqualFold(c.State, "running") && len(out) < 25 {
-			cpuPct, memMB, limitMB := d.sampleContainerStats(ctx, c.ID)
-			info.CPUPct = cpuPct
-			info.MemUsedMB = memMB
-			info.MemLimit = limitMB
+		if len(out) < maxInspectedContainers {
+			if ins, ok := d.inspectContainer(ctx, c.ID); ok {
+				info.Restarts = ins.RestartCount
+				info.MemLimit = round2(float64(ins.HostConfig.Memory) / (1024 * 1024)) // 0 = no limit
+				info.Security = &protocol.ContainerSecurity{
+					Privileged:  ins.HostConfig.Privileged,
+					OOMKilled:   ins.State.OOMKilled,
+					CapAdd:      ins.HostConfig.CapAdd,
+					PublicPorts: publicPorts,
+				}
+				for _, m := range ins.Mounts {
+					if strings.HasSuffix(m.Source, "/docker.sock") {
+						info.Security.DockerSock = true
+					}
+				}
+			}
 		}
+		if strings.EqualFold(c.State, "running") && len(out) < 25 {
+			d.sampleContainerStats(ctx, c.ID, &info)
+		}
+		seen[c.ID] = true
 		out = append(out, info)
 	}
+	d.mu.Lock()
+	for id := range d.prev {
+		if !seen[id] {
+			delete(d.prev, id)
+		}
+	}
+	d.mu.Unlock()
 	return out, "healthy"
 }
 
-func (d *DockerCollector) sampleContainerStats(ctx context.Context, id string) (cpuPct, memMB, limitMB float64) {
+const maxInspectedContainers = 60
+
+type rawDockerPort struct {
+	IP          string `json:"IP"`
+	PrivatePort int    `json:"PrivatePort"`
+	PublicPort  int    `json:"PublicPort"`
+	Type        string `json:"Type"`
+}
+
+// describePorts renders published ports with the address they listen on, and returns the host ports
+// other machines can reach. Docker lists IPv4 and IPv6 bindings separately; they become one entry.
+func describePorts(ports []rawDockerPort) (text string, public []int) {
+	var parts []string
+	seen := map[string]bool{}
+	seenPublic := map[int]bool{}
+	for _, p := range ports {
+		part := fmt.Sprintf("%d/%s", p.PrivatePort, p.Type)
+		if p.PublicPort > 0 {
+			part = fmt.Sprintf("%d->%d/%s", p.PublicPort, p.PrivatePort, p.Type)
+			ip, err := netip.ParseAddr(p.IP)
+			switch {
+			case err != nil || ip.IsUnspecified():
+				if !seenPublic[p.PublicPort] {
+					seenPublic[p.PublicPort] = true
+					public = append(public, p.PublicPort)
+				}
+			case ip.IsLoopback():
+				part = "127.0.0.1:" + part
+			default:
+				part = p.IP + ":" + part
+				if !ip.IsPrivate() && !seenPublic[p.PublicPort] {
+					seenPublic[p.PublicPort] = true
+					public = append(public, p.PublicPort)
+				}
+			}
+		}
+		if !seen[part] {
+			seen[part] = true
+			parts = append(parts, part)
+		}
+	}
+	return strings.Join(parts, ", "), public
+}
+
+func (d *DockerCollector) getJSON(ctx context.Context, path string, dst any) bool {
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("http://docker/containers/%s/stats?stream=false&one-shot=true", id), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://docker"+path, nil)
 	if err != nil {
-		return
+		return false
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return
+		return false
 	}
 	defer resp.Body.Close()
+	return resp.StatusCode < 400 && json.NewDecoder(resp.Body).Decode(dst) == nil
+}
+
+func (d *DockerCollector) inspectContainer(ctx context.Context, id string) (rawDockerInspect, bool) {
+	var ins rawDockerInspect
+	ok := d.getJSON(ctx, "/containers/"+id+"/json", &ins)
+	return ins, ok
+}
+
+// sampleContainerStats fills in CPU, memory and network usage. One-shot stats carry no previous
+// sample, so CPU and network rates are measured against the counters of the last call; the first
+// call for a container reports 0.
+func (d *DockerCollector) sampleContainerStats(ctx context.Context, id string, info *protocol.ContainerInfo) {
 	var st rawDockerStats
-	if json.NewDecoder(resp.Body).Decode(&st) != nil {
+	if !d.getJSON(ctx, "/containers/"+id+"/stats?stream=false&one-shot=true", &st) {
 		return
 	}
-	cpuDelta := float64(st.CPUStats.CPUUsage.TotalUsage - st.PreCPUStats.CPUUsage.TotalUsage)
-	sysDelta := float64(st.CPUStats.SystemCPUUsage - st.PreCPUStats.SystemCPUUsage)
-	cpus := float64(st.CPUStats.OnlineCPUs)
-	if cpus <= 0 {
-		cpus = 1
+	cur := containerSample{at: time.Now(), cpu: st.CPUStats.CPUUsage.TotalUsage, system: st.CPUStats.SystemCPUUsage}
+	for _, n := range st.Networks {
+		cur.rxBytes += n.RxBytes
+		cur.txBytes += n.TxBytes
 	}
-	if sysDelta > 0 && cpuDelta > 0 {
-		cpuPct = round2((cpuDelta / sysDelta) * cpus * 100.0)
+	d.mu.Lock()
+	prev, ok := d.prev[id]
+	d.prev[id] = cur
+	d.mu.Unlock()
+
+	// Page cache counts as usage in cgroups but is freed on demand, so `docker stats` subtracts it too.
+	used := st.MemoryStats.Usage
+	for _, key := range []string{"inactive_file", "total_inactive_file"} {
+		if cache := st.MemoryStats.Stats[key]; cache > 0 && cache < used {
+			used -= cache
+			break
+		}
 	}
-	memMB = round2(float64(st.MemoryStats.Usage) / (1024 * 1024))
-	limitMB = round2(float64(st.MemoryStats.Limit) / (1024 * 1024))
-	return
+	info.MemUsedMB = round2(float64(used) / (1024 * 1024))
+	if !ok {
+		return
+	}
+	if cur.cpu > prev.cpu && cur.system > prev.system {
+		info.CPUPct = round2(float64(cur.cpu-prev.cpu) / float64(cur.system-prev.system) * float64(max(st.CPUStats.OnlineCPUs, 1)) * 100)
+	}
+	if secs := cur.at.Sub(prev.at).Seconds(); secs > 0 {
+		if cur.rxBytes >= prev.rxBytes {
+			info.NetRxBps = round2(float64(cur.rxBytes-prev.rxBytes) / secs)
+		}
+		if cur.txBytes >= prev.txBytes {
+			info.NetTxBps = round2(float64(cur.txBytes-prev.txBytes) / secs)
+		}
+	}
 }
 
 func (d *DockerCollector) ContainerAction(ctx context.Context, id, op string) error {

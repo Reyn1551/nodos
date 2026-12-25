@@ -1,6 +1,7 @@
 export type PageKey =
   | 'overview'
   | 'inbox'
+  | 'security'
   | 'vps'
   | 'projects'
   | 'docker'
@@ -14,6 +15,16 @@ export interface User {
   email: string
   name: string
   role: string
+}
+
+export interface UserSession {
+  id: string
+  ip_addr: string
+  user_agent: string
+  created_at: string
+  last_seen_at: string
+  expires_at: string
+  current: boolean
 }
 
 export interface HostSpec {
@@ -84,9 +95,109 @@ export interface VPSNode {
   systemd_units?: SystemdUnit[]
   cron_jobs?: CronJob[]
   updates?: UpdateStatus
+  security?: HostSecurity
   containers_count: number
   last_seen_at?: string
   created_at: string
+}
+
+export type Setting = 'yes' | 'no' | 'active' | 'inactive' | 'unknown' | string
+
+export interface ListeningPort {
+  proto: string
+  port: number
+  address: string
+  process?: string
+  public: boolean
+}
+
+export interface SSHSource {
+  ip: string
+  user?: string
+  count: number
+  last_at: string
+}
+
+export interface HostSecurity {
+  checked_at: string
+  ssh_port?: number
+  ssh_root_login: Setting
+  ssh_password_auth: Setting
+  firewall: Setting
+  firewall_detail?: string
+  fail2ban: Setting
+  auto_updates: Setting
+  listening_ports: ListeningPort[] | null
+  ssh_log_read: boolean
+  failed_logins_24h: number
+  failed_sources?: SSHSource[]
+  accepted_logins?: SSHSource[]
+  extra_root_users?: string[]
+  empty_password_users?: string[]
+  notes?: string[]
+}
+
+export interface Dismissal {
+  key: string
+  reason: string
+  created_by: string
+  created_at: string
+  until?: string
+}
+
+export interface SecurityFinding {
+  id: string
+  severity: 'critical' | 'warning' | 'info' | string
+  title: string
+  detail: string
+  fix: string
+  key: string
+  accepted?: Dismissal
+}
+
+export interface HostSecurityView {
+  node_id: string
+  name: string
+  status: string
+  agent_version: string
+  agent_outdated: boolean
+  snapshot?: HostSecurity
+  updates?: UpdateStatus
+  findings: SecurityFinding[]
+}
+
+export interface SecurityEvent {
+  id: string
+  kind: string
+  severity: string
+  node_id?: string
+  node_name?: string
+  title: string
+  detail: string
+  created_at: string
+}
+
+export interface SecurityOverview {
+  counts: Record<string, number>
+  hosts: HostSecurityView[]
+  projects: {
+    project_id: string
+    name: string
+    app_url?: string
+    score: number
+    last_audit_at?: string
+    checks: ProjectAuditCheck[] | null
+    passed: number
+  }[]
+  account: {
+    two_factor: boolean
+    recovery_codes_left: number
+    weak_password: boolean
+    sessions: number
+    failed_logins_24h: number
+  }
+  events: SecurityEvent[] | null
+  agent_version: string
 }
 
 export interface UpdateStatus {
@@ -102,6 +213,7 @@ export interface NodeMetricPoint {
   time: string
   node_id: string
   cpu_pct: number
+  cpu_max_pct: number
   mem_used_bytes: number
   mem_total_bytes: number
   disk_used_pct: number
@@ -141,6 +253,16 @@ export interface ProjectAuditCheck {
   status: 'pass' | 'warn' | 'fail'
   detail: string
   fix?: string
+  minor?: boolean
+  accepted?: boolean
+  accepted_reason?: string
+}
+
+export interface AuditScorePoint {
+  at: string
+  score: number
+  warn: number
+  fail: number
 }
 
 export interface ProjectAuditReport {
@@ -152,6 +274,7 @@ export interface ProjectAuditReport {
     pass: number
     warn: number
     fail: number
+    accepted?: number
   }
   checks: ProjectAuditCheck[]
 }
@@ -173,6 +296,13 @@ export interface ContainerRecord {
   net_tx_bps: number
   restarts: number
   project_id?: string
+  security?: {
+    privileged: boolean
+    docker_sock: boolean
+    oom_killed: boolean
+    cap_add?: string[]
+    public_ports?: number[]
+  }
   updated_at: string
 }
 
@@ -253,7 +383,33 @@ export interface APIEndpoint {
   last_latency_ms: number
   ssl_expires_at?: string
   last_checked_at?: string
+  last_error?: string
+  paused?: boolean
+  uptime?: UptimeSummary
   created_at: string
+}
+
+export interface UptimeBucket {
+  start: string
+  checks: number
+  ok: number
+  avg_ms: number
+  max_ms: number
+}
+
+/** Percentages are -1 when nothing was checked in that period. */
+export interface UptimeSummary {
+  pct_24h: number
+  pct_7d: number
+  pct_30d: number
+  avg_ms_24h: number
+  bars: UptimeBucket[]
+}
+
+export interface Outage {
+  started_at: string
+  ended_at?: string
+  reason: string
 }
 
 export interface APIMetricAggregate {
@@ -280,6 +436,7 @@ export interface ErrorGroup {
   stacktrace: string
   commit_sha: string
   last_seen_at: string
+  resolved_at?: string
 }
 
 export interface AlertRule {
@@ -374,10 +531,12 @@ export interface InboxItem {
   page: PageKey | 'account' | string
   target_id?: string
   since?: string
+  dismissible?: boolean
 }
 
 export interface InboxPayload {
   items: InboxItem[]
+  hidden?: InboxItem[]
   counts: Record<string, number>
   summary: {
     nodes_online: number
@@ -406,6 +565,9 @@ export interface SettingsView {
   deploy_health_timeout_sec: number
   backup_keep: number
   backup_timeout_min: number
+  notify_new_login: boolean
+  session_hours: number
+  audit_log_days: number
   server_timezone: string
   server_time: string
 }

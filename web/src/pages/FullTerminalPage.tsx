@@ -80,7 +80,7 @@ export function FullTerminalPage({ nodeId, onExit }: FullTerminalPageProps) {
             </span>
           )}
         </div>
-        {loadErr && <span className="text-xs font-medium text-vermilion">{loadErr}</span>}
+        {loadErr && <span className="text-xs font-medium text-accent">{loadErr}</span>}
       </header>
 
       <div className="min-h-0 flex-1">

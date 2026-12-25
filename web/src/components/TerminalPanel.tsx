@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Terminal, Copy, Check, Trash2, Moon, Sun, ExternalLink } from 'lucide-react'
 
+import { copyText } from '../lib/api'
+import { useTheme } from '../lib/theme'
+
 type TermTheme = 'light' | 'dark'
 
 interface TerminalPanelProps {
@@ -34,13 +37,17 @@ export function TerminalPanel({
   const [history, setHistory] = useState<string[]>([])
   const [histIdx, setHistIdx] = useState(-1)
   const [copied, setCopied] = useState(false)
-  const [theme, setTheme] = useState<TermTheme>(() => {
+  const page = useTheme()
+  // Follows the page until a terminal theme is picked.
+  const [picked, setPicked] = useState<TermTheme | null>(() => {
     try {
-      return localStorage.getItem('nodos_terminal_theme') === 'dark' ? 'dark' : 'light'
+      const saved = localStorage.getItem('nodos_terminal_theme')
+      return saved === 'dark' || saved === 'light' ? saved : null
     } catch {
-      return 'light'
+      return null
     }
   })
+  const theme: TermTheme = page.dark ? 'dark' : (picked ?? 'light')
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -55,19 +62,17 @@ export function TerminalPanel({
   }, [output, loading])
 
   const toggleTheme = () => {
-    setTheme((prev) => {
-      const next: TermTheme = prev === 'light' ? 'dark' : 'light'
-      try {
-        localStorage.setItem('nodos_terminal_theme', next)
-      } catch {
-        // ignore storage errors
-      }
-      return next
-    })
+    const next: TermTheme = theme === 'light' ? 'dark' : 'light'
+    setPicked(next)
+    try {
+      localStorage.setItem('nodos_terminal_theme', next)
+    } catch {
+      // ignore storage errors
+    }
   }
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(output || '')
+  const handleCopy = async () => {
+    if (!(await copyText(output || ''))) return
     setCopied(true)
     setTimeout(() => setCopied(false), 1500)
   }
@@ -123,35 +128,35 @@ export function TerminalPanel({
   }
 
   const shellClass = fullHeight
-    ? `flex h-full flex-col overflow-hidden ${isDark ? 'bg-[#161b22] text-[#e6edf3]' : 'bg-surface-outer text-ink-primary'}`
+    ? `flex h-full flex-col overflow-hidden ${isDark ? 'bg-term-bar text-term-ink' : 'bg-surface-outer text-ink-primary'}`
     : `overflow-hidden rounded-[20px] border ${
-        isDark ? 'border-[#30363d] bg-[#161b22] text-[#e6edf3]' : 'border-hairline bg-surface-outer text-ink-primary'
+        isDark ? 'border-term-line bg-term-bar text-term-ink' : 'border-hairline bg-surface-outer text-ink-primary'
       }`
 
   const headerClass = isDark
-    ? 'flex flex-wrap items-center justify-between gap-2 border-b border-[#30363d] bg-[#161b22] px-4 py-2.5'
+    ? 'flex flex-wrap items-center justify-between gap-2 border-b border-term-line bg-term-bar px-4 py-2.5'
     : 'flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-surface-outer px-4 py-2.5'
 
   const headerBtnClass = isDark
-    ? 'inline-flex items-center gap-1 rounded-[10px] border border-[#30363d] bg-[#0f1117] px-2.5 py-1 text-xs font-medium text-[#c9d1d9] transition hover:text-white'
+    ? 'inline-flex items-center gap-1 rounded-[10px] border border-term-line bg-term-bg px-2.5 py-1 text-xs font-medium text-term-soft transition hover:text-white'
     : 'inline-flex items-center gap-1 rounded-[10px] border border-hairline bg-canvas px-2.5 py-1 text-xs font-medium text-ink-secondary transition hover:text-ink-primary'
 
   const bodySizing = fullHeight ? 'flex-1 p-5' : 'max-h-[420px] min-h-[260px] p-4'
-  const bodyColors = isDark ? 'bg-[#0f1117] text-[#e6edf3]' : 'bg-canvas text-ink-primary'
+  const bodyColors = isDark ? 'bg-term-bg text-term-ink' : 'bg-canvas text-ink-primary'
 
   return (
     <div className={shellClass}>
       <div className={headerClass}>
         <div className="flex items-center gap-2.5">
-          <Terminal className={`h-4 w-4 ${isDark ? 'text-[#3fb950]' : 'text-vermilion'}`} />
-          <span className={`font-mono text-xs font-semibold ${isDark ? 'text-[#e6edf3]' : 'text-ink-primary'}`}>
+          <Terminal className={`h-4 w-4 ${isDark ? 'text-term-ok' : 'text-accent'}`} />
+          <span className={`font-mono text-xs font-semibold ${isDark ? 'text-term-ink' : 'text-ink-primary'}`}>
             {title}
           </span>
           {subtitle && (
             <span
               className={`rounded-md border px-2 py-0.5 font-mono text-xs ${
                 isDark
-                  ? 'border-[#30363d] bg-[#0f1117] text-[#c9d1d9]'
+                  ? 'border-term-line bg-term-bg text-term-soft'
                   : 'border-hairline bg-canvas text-ink-secondary'
               }`}
             >
@@ -160,15 +165,12 @@ export function TerminalPanel({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className={headerBtnClass}
-            title={isDark ? 'Switch to light theme' : 'Switch to Linux dark theme'}
-          >
-            {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            <span>{isDark ? 'Light' : 'Linux Dark'}</span>
-          </button>
+          {!page.dark && (
+            <button type="button" onClick={toggleTheme} className={headerBtnClass} title={isDark ? 'Use a light terminal' : 'Use a dark terminal'}>
+              {isDark ? <Sun className="h-3.5 w-3.5" aria-hidden="true" /> : <Moon className="h-3.5 w-3.5" aria-hidden="true" />}
+              <span>{isDark ? 'Light' : 'Dark'}</span>
+            </button>
+          )}
           {onOpenNewPage && (
             <button
               type="button"
@@ -177,7 +179,7 @@ export function TerminalPanel({
               title="Open full-page terminal in new tab"
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              <span>Full Page</span>
+              <span>Full page</span>
             </button>
           )}
           {interactive && onClear && (
@@ -193,7 +195,7 @@ export function TerminalPanel({
           )}
           <button type="button" onClick={handleCopy} className={headerBtnClass}>
             {copied ? (
-              <Check className={`h-3.5 w-3.5 ${isDark ? 'text-[#3fb950]' : 'text-emerald'}`} />
+              <Check className={`h-3.5 w-3.5 ${isDark ? 'text-term-ok' : 'text-ok'}`} />
             ) : (
               <Copy className="h-3.5 w-3.5" />
             )}
@@ -212,48 +214,48 @@ export function TerminalPanel({
         {output ? (
           <pre
             className={`whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed ${
-              isDark ? 'text-[#e6edf3]' : 'text-ink-primary'
+              isDark ? 'text-term-ink' : 'text-ink-primary'
             }`}
           >
             {output}
           </pre>
         ) : (
           !interactive && (
-            <div className={`text-xs ${isDark ? 'text-[#8b949e]' : 'text-ink-secondary'}`}>
-              {loading ? 'Executing command on remote agent...' : 'No output yet.'}
+            <div className={`text-xs ${isDark ? 'text-term-muted' : 'text-ink-secondary'}`}>
+              {loading ? 'Loading' : 'No output yet.'}
             </div>
           )
         )}
 
         {interactive && onRunCommand && (
-          <div className={`flex items-center gap-1.5 ${output ? 'mt-2' : ''}`}>
-            <span className={`shrink-0 select-none font-semibold ${isDark ? 'text-[#3fb950]' : 'text-emerald'}`}>
+          <div className={`flex flex-wrap items-center gap-x-1.5 ${output ? 'mt-2' : ''}`}>
+            <span className={`shrink-0 select-none font-semibold ${isDark ? 'text-term-ok' : 'text-ok'}`}>
               {promptUser}@{hostLabel}
             </span>
-            <span className={`shrink-0 select-none ${isDark ? 'text-[#8b949e]' : 'text-ink-micro'}`}>:</span>
-            <span className={`shrink-0 select-none font-semibold ${isDark ? 'text-[#ff7b72]' : 'text-vermilion'}`}>
+            <span className={`shrink-0 select-none ${isDark ? 'text-term-muted' : 'text-ink-micro'}`}>:</span>
+            <span className={`shrink-0 select-none font-semibold ${isDark ? 'text-term-accent' : 'text-accent'}`}>
               ~
             </span>
-            <span className={`mr-1 shrink-0 select-none font-semibold ${isDark ? 'text-[#e6edf3]' : 'text-ink-primary'}`}>
+            <span className={`mr-1 shrink-0 select-none font-semibold ${isDark ? 'text-term-ink' : 'text-ink-primary'}`}>
               $
             </span>
             {loading ? (
-              <span className={isDark ? 'text-[#8b949e]' : 'text-ink-secondary'}>executing...</span>
+              <span className={isDark ? 'text-term-muted' : 'text-ink-secondary'}>running</span>
             ) : (
               <input
                 ref={inputRef}
                 value={cmd}
                 onChange={(e) => setCmd(e.target.value)}
                 onKeyDown={handleKeyDown}
-                autoFocus
+                autoFocus={fullHeight}
                 spellCheck={false}
                 autoComplete="off"
                 autoCapitalize="off"
                 aria-label="Remote shell command prompt"
                 placeholder="type command (e.g. df -h, docker ps, free -h)"
-                className={`min-w-0 flex-1 bg-transparent font-mono text-[13px] focus:outline-none ${
+                className={`min-w-0 flex-1 basis-56 bg-transparent font-mono text-[13px] focus:outline-none ${
                   isDark
-                    ? 'text-[#e6edf3] caret-[#3fb950] placeholder:text-[#8b949e]'
+                    ? 'text-term-ink caret-term-ok placeholder:text-term-muted'
                     : 'text-ink-primary caret-vermilion placeholder:text-ink-micro'
                 }`}
               />

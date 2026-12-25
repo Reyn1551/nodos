@@ -2,15 +2,12 @@ import { useEffect, useState } from 'react'
 import { Bell, Check, Loader2, Save, Send } from 'lucide-react'
 import { SettingsView } from '../types'
 import { apiFetch, timeAgo } from '../lib/api'
+import { btnPrimary, btnSecondary, inputCls, Notice, PageHeader } from '../components/ui'
 
 interface SettingsPageProps {
   onSaved: () => void
 }
 
-const focusRing = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion'
-const inputCls = `mt-1.5 min-h-11 w-full rounded-[12px] border border-hairline bg-canvas px-3 text-sm text-ink-primary disabled:cursor-not-allowed disabled:bg-surface-tile aria-[invalid=true]:border-danger ${focusRing}`
-const btnPrimary = `inline-flex min-h-11 items-center justify-center gap-2 rounded-[12px] bg-vermilion px-4 text-sm font-semibold text-white transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 ${focusRing}`
-const btnSecondary = `inline-flex min-h-11 items-center justify-center gap-2 rounded-[12px] border border-hairline bg-canvas px-4 text-sm font-medium text-ink-primary transition hover:bg-surface-outer active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 ${focusRing}`
 
 const CHANNELS: { value: string; label: string; placeholder: string; help: string }[] = [
   {
@@ -42,6 +39,9 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
   const [healthTimeout, setHealthTimeout] = useState('90')
   const [backupKeep, setBackupKeep] = useState('7')
   const [backupTimeout, setBackupTimeout] = useState('30')
+  const [notifyLogin, setNotifyLogin] = useState(true)
+  const [sessionHours, setSessionHours] = useState('24')
+  const [auditDays, setAuditDays] = useState('365')
   const [saveStatus, setSaveStatus] = useState<Status>({ kind: 'idle' })
   const [digestStatus, setDigestStatus] = useState<Status>({ kind: 'idle' })
 
@@ -55,6 +55,9 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
     setHealthTimeout(String(v.deploy_health_timeout_sec))
     setBackupKeep(String(v.backup_keep))
     setBackupTimeout(String(v.backup_timeout_min))
+    setNotifyLogin(v.notify_new_login)
+    setSessionHours(String(v.session_hours))
+    setAuditDays(String(v.audit_log_days))
   }
 
   const load = () =>
@@ -119,6 +122,8 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
     healthTimeout: [0, 600],
     backupKeep: [1, 365],
     backupTimeout: [1, 360],
+    sessionHours: [1, 720],
+    auditDays: [0, 3650],
   } as const
   const invalid = (v: string, [min, max]: readonly [number, number]) => {
     const n = num(v)
@@ -129,7 +134,9 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
     invalid(auditHours, ranges.auditHours) ||
     invalid(healthTimeout, ranges.healthTimeout) ||
     invalid(backupKeep, ranges.backupKeep) ||
-    invalid(backupTimeout, ranges.backupTimeout)
+    invalid(backupTimeout, ranges.backupTimeout) ||
+    invalid(sessionHours, ranges.sessionHours) ||
+    invalid(auditDays, ranges.auditDays)
 
   const saveAutomation = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -149,6 +156,9 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
           deploy_health_timeout_sec: num(healthTimeout),
           backup_keep: num(backupKeep),
           backup_timeout_min: num(backupTimeout),
+          notify_new_login: notifyLogin,
+          session_hours: num(sessionHours),
+          audit_log_days: num(auditDays),
         }),
       })
       apply(v)
@@ -172,14 +182,18 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
   if (!view) {
     return (
       <div className="space-y-4">
-        <h1 className="text-3xl font-medium tracking-tight text-ink-primary">Settings</h1>
+        <PageHeader title="Settings">Notifications, automatic jobs and sign-in.</PageHeader>
         {loadErr ? (
-          <div role="alert" className="rounded-[16px] border border-danger-line bg-danger-soft px-4 py-3 text-sm text-danger">
-            Could not load settings: {loadErr}.{' '}
-            <button onClick={() => void load()} className={`font-semibold underline ${focusRing}`}>
-              Try again
-            </button>
-          </div>
+          <Notice
+            tone="error"
+            action={
+              <button onClick={() => void load()} className={btnSecondary}>
+                Try again
+              </button>
+            }
+          >
+            Could not load settings: {loadErr}.
+          </Notice>
         ) : (
           <p className="flex items-center gap-2 text-sm text-ink-secondary">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> Loading settings
@@ -191,13 +205,9 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-medium tracking-tight text-ink-primary">Settings</h1>
-        <p className="max-w-2xl text-sm text-ink-secondary">
-          Set these once. Nodos then watches, backs up, deploys and reports on its own. Server time:{' '}
-          {new Date(view.server_time).toLocaleString()} ({view.server_timezone}).
-        </p>
-      </div>
+      <PageHeader title="Settings">
+        Notifications, automatic jobs and sign-in. Schedules follow the server clock: {new Date(view.server_time).toLocaleString()} ({view.server_timezone}).
+      </PageHeader>
 
       <section aria-labelledby="notify-h" className="rounded-[24px] border border-hairline bg-surface-outer p-5 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -209,7 +219,7 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
           </div>
           <span
             className={`rounded-full border px-3 py-1 text-xs font-semibold ${
-              view.notify.configured ? 'border-hairline bg-ok-soft text-emerald' : 'border-warn-line bg-warn-soft text-warn-ink'
+              view.notify.configured ? 'border-hairline bg-ok-soft text-ok' : 'border-warn-line bg-warn-soft text-warn-ink'
             }`}
           >
             {view.notify.configured
@@ -218,7 +228,7 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
           </span>
         </div>
 
-        <form onSubmit={saveChannel} className="mt-4 grid gap-4 md:grid-cols-[200px_1fr]">
+        <form onSubmit={saveChannel} className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-[200px_1fr]">
           <div>
             <label htmlFor="ch-type" className="text-sm font-medium text-ink-secondary">
               Channel
@@ -279,9 +289,9 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
 
       <form onSubmit={saveAutomation} aria-labelledby="auto-h" className="rounded-[24px] border border-hairline bg-surface-outer p-5 sm:p-6">
         <h2 id="auto-h" className="text-lg font-semibold text-ink-primary">
-          Automatic jobs
+          Automatic jobs and sign-in
         </h2>
-        <div className="mt-4 grid gap-5 md:grid-cols-2 xl:grid-cols-3">
+        <div className="mt-4 grid grid-cols-1 gap-x-6 gap-y-8 md:grid-cols-2 xl:grid-cols-4">
           <fieldset className="space-y-3">
             <legend className="text-sm font-semibold text-ink-primary">Daily report</legend>
             <Toggle id="digest-on" checked={digestEnabled} onChange={setDigestEnabled} label="Send a daily summary" />
@@ -307,6 +317,13 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
             <NumField id="bk-to" label="Time limit per backup (minutes, 1-360)" value={backupTimeout} onChange={setBackupTimeout} bad={invalid(backupTimeout, ranges.backupTimeout)} />
             <p className="text-xs text-ink-secondary">Schedules are set per database on the Databases page.</p>
           </fieldset>
+
+          <fieldset className="space-y-3">
+            <legend className="text-sm font-semibold text-ink-primary">Sign-in and records</legend>
+            <Toggle id="new-login" checked={notifyLogin} onChange={setNotifyLogin} label="Tell me about sign-ins from a new address" />
+            <NumField id="sess-h" label="Stay signed in for (hours, 1-720)" value={sessionHours} onChange={setSessionHours} bad={invalid(sessionHours, ranges.sessionHours)} />
+            <NumField id="audit-d" label="Keep the audit log for (days, 0 = always)" value={auditDays} onChange={setAuditDays} bad={invalid(auditDays, ranges.auditDays)} />
+          </fieldset>
         </div>
         <div className="mt-5 flex flex-wrap items-center gap-3">
           <button type="submit" disabled={saveStatus.kind === 'busy'} className={btnPrimary}>
@@ -323,7 +340,7 @@ export function SettingsPage({ onSaved }: SettingsPageProps) {
 function StatusLine({ status }: { status: Status }) {
   if (status.kind === 'ok') {
     return (
-      <p role="status" className="flex items-center gap-1.5 text-sm text-emerald">
+      <p role="status" className="flex items-center gap-1.5 text-sm text-ok">
         <Check className="h-4 w-4" aria-hidden="true" /> {status.msg}
       </p>
     )
@@ -361,7 +378,7 @@ function NumField(props: { id: string; label: string; value: string; onChange: (
 function Toggle({ id, checked, onChange, label }: { id: string; checked: boolean; onChange: (v: boolean) => void; label: string }) {
   return (
     <label htmlFor={id} className="flex min-h-11 cursor-pointer items-center gap-3 text-sm text-ink-primary">
-      <input id={id} type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className={`h-5 w-5 accent-vermilion ${focusRing}`} />
+      <input id={id} type="checkbox" role="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} className="switch" />
       {label}
     </label>
   )

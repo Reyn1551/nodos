@@ -22,6 +22,9 @@ const (
 	setHealthTimeoutSec = "deploy.health_timeout_sec"
 	setBackupKeep       = "backup.keep"
 	setBackupTimeoutMin = "backup.timeout_min"
+	setNotifyNewLogin   = "security.notify_new_login"
+	setSessionHours     = "security.session_hours"
+	setAuditLogDays     = "security.audit_log_days"
 
 	defDigestEnabled    = true
 	defDigestHour       = 8
@@ -30,6 +33,9 @@ const (
 	defHealthTimeoutSec = 90
 	defBackupKeep       = 7
 	defBackupTimeoutMin = 30
+	defNotifyNewLogin   = true
+	defSessionHours     = 24
+	defAuditLogDays     = 365
 
 	sealedPrefix = "enc:v1:"
 )
@@ -93,6 +99,9 @@ type settingsView struct {
 	DeployHealthTimeout int        `json:"deploy_health_timeout_sec"`
 	BackupKeep          int        `json:"backup_keep"`
 	BackupTimeoutMin    int        `json:"backup_timeout_min"`
+	NotifyNewLogin      bool       `json:"notify_new_login"`
+	SessionHours        int        `json:"session_hours"`
+	AuditLogDays        int        `json:"audit_log_days"`
 	ServerTimezone      string     `json:"server_timezone"`
 	ServerTime          time.Time  `json:"server_time"`
 }
@@ -118,6 +127,9 @@ func (s *Server) buildSettingsView(ctx context.Context) settingsView {
 	v.DeployHealthTimeout = clampInt(s.store.SettingInt(ctx, setHealthTimeoutSec, defHealthTimeoutSec), 0, 600)
 	v.BackupKeep = clampInt(s.store.SettingInt(ctx, setBackupKeep, defBackupKeep), 1, 365)
 	v.BackupTimeoutMin = clampInt(s.store.SettingInt(ctx, setBackupTimeoutMin, defBackupTimeoutMin), 1, 360)
+	v.NotifyNewLogin = s.store.SettingBool(ctx, setNotifyNewLogin, defNotifyNewLogin)
+	v.SessionHours = s.sessionHours(ctx)
+	v.AuditLogDays = s.auditLogDays(ctx)
 	now := time.Now()
 	v.ServerTimezone = now.Location().String()
 	if name, _ := now.Zone(); v.ServerTimezone == "Local" {
@@ -125,6 +137,14 @@ func (s *Server) buildSettingsView(ctx context.Context) settingsView {
 	}
 	v.ServerTime = now
 	return v
+}
+
+func (s *Server) sessionHours(ctx context.Context) int {
+	return clampInt(s.store.SettingInt(ctx, setSessionHours, defSessionHours), 1, 720)
+}
+
+func (s *Server) auditLogDays(ctx context.Context) int {
+	return clampInt(s.store.SettingInt(ctx, setAuditLogDays, defAuditLogDays), 0, 3650)
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +164,9 @@ type settingsUpdate struct {
 	DeployHealthTimeout *int  `json:"deploy_health_timeout_sec"`
 	BackupKeep          *int  `json:"backup_keep"`
 	BackupTimeoutMin    *int  `json:"backup_timeout_min"`
+	NotifyNewLogin      *bool `json:"notify_new_login"`
+	SessionHours        *int  `json:"session_hours"`
+	AuditLogDays        *int  `json:"audit_log_days"`
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -166,6 +189,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		{req.DeployHealthTimeout, 0, 600, "deploy_health_timeout_sec"},
 		{req.BackupKeep, 1, 365, "backup_keep"},
 		{req.BackupTimeoutMin, 1, 360, "backup_timeout_min"},
+		{req.SessionHours, 1, 720, "session_hours"},
+		{req.AuditLogDays, 0, 3650, "audit_log_days"},
 	} {
 		if c.v != nil && (*c.v < c.min || *c.v > c.max) {
 			writeError(w, http.StatusBadRequest, c.label+" must be between "+strconv.Itoa(c.min)+" and "+strconv.Itoa(c.max))
@@ -228,6 +253,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		setInt(setHealthTimeoutSec, req.DeployHealthTimeout),
 		setInt(setBackupKeep, req.BackupKeep),
 		setInt(setBackupTimeoutMin, req.BackupTimeoutMin),
+		setBool(setNotifyNewLogin, req.NotifyNewLogin),
+		setInt(setSessionHours, req.SessionHours),
+		setInt(setAuditLogDays, req.AuditLogDays),
 	} {
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())

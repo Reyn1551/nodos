@@ -23,15 +23,27 @@ type ProjectAuditCheck struct {
 	Status   string `json:"status"` // pass | warn | fail
 	Detail   string `json:"detail"`
 	Fix      string `json:"fix,omitempty"`
+	Minor    bool   `json:"minor,omitempty"` // costs fewer points
+
+	// Accepted is set when an owner decided to live with this result. It then costs no points.
+	Accepted       bool   `json:"accepted,omitempty"`
+	AcceptedReason string `json:"accepted_reason,omitempty"`
 }
+
+// auditVersion changes whenever checks are added or scored differently, so an upgrade of Nodos
+// is not reported as a project getting worse.
+const auditVersion = 2
 
 type ProjectAuditSummary struct {
 	Pass int `json:"pass"`
 	Warn int `json:"warn"`
 	Fail int `json:"fail"`
+
+	Accepted int `json:"accepted"`
 }
 
 type ProjectAuditReport struct {
+	Version   int                 `json:"version"`
 	Score     int                 `json:"score"`
 	Grade     string              `json:"grade"`
 	CheckedAt time.Time           `json:"checked_at"`
@@ -71,7 +83,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 			Title:    "Live App URL & Reachability",
 			Status:   "warn",
 			Detail:   "No live application URL configured for HTTP health, TLS, and leak checks.",
-			Fix:      "Set Live App URL (e.g. https://app.example.com) in Project Settings to enable live security and uptime checks.",
+			Fix:      "Set Live App URL (e.g. https://app.example.com) in the project settings to enable live security and uptime checks.",
 		})
 	} else if _, uerr := security.ValidateHTTPURL(baseURL, allowPrivate); uerr != nil {
 		checks = append(checks, ProjectAuditCheck{
@@ -225,48 +237,38 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 		checks = append(checks, ProjectAuditCheck{
 			ID:       "secret_leak_probe",
 			Category: "Security",
-			Title:    "Public .env & .git Exposure Check",
+			Title:    "Exposed Secrets and Backup Files",
 			Status:   "warn",
 			Detail:   "Skipped because live App URL is missing or unreachable.",
-			Fix:      "Set a reachable App URL so Nodos can verify /.env and /.git/HEAD are not publicly downloadable.",
+			Fix:      "Set a reachable App URL so Nodos can verify that .env, .git and backup files are not publicly downloadable.",
 		})
 	} else {
-		probeClient := security.NewSafeHTTPClient(5*time.Second, allowPrivate)
-		probeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-		var exposed []string
-		for _, pathSuffix := range []string{"/.env", "/.git/HEAD"} {
-			if body, code, ok := probeSensitivePath(ctx, probeClient, baseURL+pathSuffix); ok && code == http.StatusOK {
-				low := strings.ToLower(body)
-				isHTML := strings.Contains(low, "<!doctype") || strings.Contains(low, "<html")
-				if !isHTML {
-					if pathSuffix == "/.env" && reEnvLine.MatchString(body) {
-						exposed = append(exposed, pathSuffix)
-					} else if pathSuffix == "/.git/HEAD" && strings.Contains(body, "ref: refs/") {
-						exposed = append(exposed, pathSuffix)
-					}
-				}
-			}
-		}
+		exposed := probeExposedFiles(ctx, baseURL, allowPrivate)
 		if len(exposed) > 0 {
 			checks = append(checks, ProjectAuditCheck{
 				ID:       "secret_leak_probe",
 				Category: "Security",
-				Title:    "Public .env & .git Exposure Check",
+				Title:    "Exposed Secrets and Backup Files",
 				Status:   "fail",
-				Detail:   "CRITICAL: Sensitive files are publicly readable over HTTP: " + strings.Join(exposed, ", "),
-				Fix:      "Block dotfile access (location ~ /\\. { deny all; }) in your web server immediately, remove .env/.git from web root, and rotate any leaked keys.",
+				Detail:   "Anyone can download these files: " + strings.Join(exposed, ", "),
+				Fix:      "Block dotfile access (location ~ /\\. { deny all; }) in your web server immediately, remove the files from the web root, and replace every key and password they contain.",
 			})
 		} else {
 			checks = append(checks, ProjectAuditCheck{
 				ID:       "secret_leak_probe",
 				Category: "Security",
-				Title:    "Public .env & .git Exposure Check",
+				Title:    "Exposed Secrets and Backup Files",
 				Status:   "pass",
-				Detail:   "No public /.env or /.git/HEAD exposure detected.",
+				Detail:   fmt.Sprintf("None of %d common secret, backup and debug files is publicly readable.", len(exposedFiles)),
 			})
 		}
+	}
+
+	if liveResp != nil {
+		checks = append(checks, liveSecurityChecks(ctx, baseURL, liveResp, allowPrivate, time.Now())...)
+	}
+	if baseURL != "" || p.ProjectType == "static" {
+		checks = append(checks, s.uptimeCheck(ctx, p))
 	}
 
 	if p.ProjectType == "static" {
@@ -304,47 +306,6 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 			}
 		}
 
-		// 6 (Static). 24/7 Synthetic Uptime Monitor Linkage
-		endpoints, _ := s.store.ListAPIEndpoints(ctx)
-		var epTotal, epHealthy, epDown int
-		for _, ep := range endpoints {
-			if ep.ProjectID == p.ID {
-				epTotal++
-				if ep.Status == "healthy" {
-					epHealthy++
-				} else if ep.Status == "down" {
-					epDown++
-				}
-			}
-		}
-		if epDown > 0 {
-			checks = append(checks, ProjectAuditCheck{
-				ID:       "synthetic_uptime",
-				Category: "Reliability",
-				Title:    "24/7 Synthetic Uptime Monitor",
-				Status:   "fail",
-				Detail:   fmt.Sprintf("%d linked uptime monitor(s) currently reporting DOWN.", epDown),
-				Fix:      "Open the APIs tab to inspect failing HTTP status codes and recent outage details.",
-			})
-		} else if epTotal > 0 {
-			checks = append(checks, ProjectAuditCheck{
-				ID:       "synthetic_uptime",
-				Category: "Reliability",
-				Title:    "24/7 Synthetic Uptime Monitor",
-				Status:   "pass",
-				Detail:   fmt.Sprintf("%d uptime monitor(s) active (%d healthy).", epTotal, epHealthy),
-			})
-		} else {
-			checks = append(checks, ProjectAuditCheck{
-				ID:       "synthetic_uptime",
-				Category: "Reliability",
-				Title:    "24/7 Synthetic Uptime Monitor",
-				Status:   "warn",
-				Detail:   "No continuous uptime monitor configured for this static site yet.",
-				Fix:      "Click Auto-Detect APIs above (or add your App URL in the APIs tab) so Nodos checks uptime and latency 24/7.",
-			})
-		}
-
 		// 7 (Static). Git Repository Linkage
 		if strings.TrimSpace(p.RepoURL) == "" {
 			checks = append(checks, ProjectAuditCheck{
@@ -353,7 +314,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 				Title:    "Source Repository Tracking",
 				Status:   "warn",
 				Detail:   "Git repository URL is not recorded for this project.",
-				Fix:      "Add your Git repository URL in Project Settings for release traceability.",
+				Fix:      "Add your Git repository URL in the project settings for release traceability.",
 			})
 		} else {
 			checks = append(checks, ProjectAuditCheck{
@@ -374,7 +335,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 				Title:    "Linked VPS Node Health",
 				Status:   "warn",
 				Detail:   "Project is not linked to any VPS node yet.",
-				Fix:      "Assign your target VPS node in Project Settings to correlate host CPU, RAM, and disk pressure with this app.",
+				Fix:      "Assign your target VPS node in the project settings to correlate host CPU, RAM, and disk pressure with this app.",
 			})
 		} else {
 			offlineCount := 0
@@ -426,6 +387,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 		// 6 & 7. Container Runtime Health & Memory Limits
 		allContainers, _ := s.store.ListContainers(ctx, "")
 		linkedCtrs := make([]string, 0)
+		linkedRecords := make([]store.ContainerRecord, 0)
 		unhealthyCtrs := make([]string, 0)
 		restartingCtrs := make([]string, 0)
 		unboundedMemCtrs := make([]string, 0)
@@ -443,6 +405,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 				continue
 			}
 			linkedCtrs = append(linkedCtrs, c.Name)
+			linkedRecords = append(linkedRecords, c)
 			if !strings.EqualFold(c.State, "running") {
 				unhealthyCtrs = append(unhealthyCtrs, fmt.Sprintf("%s (%s)", c.Name, c.State))
 			} else if c.MemLimitMB <= 0 {
@@ -460,7 +423,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 				Title:    "Container Runtime & Crash Loops",
 				Status:   "warn",
 				Detail:   "No active Docker containers are mapped to this project yet.",
-				Fix:      "Click Auto-Link Docker above, map container names in Project Settings, or label containers with nodos.project to detect crashes and restarts.",
+				Fix:      "Press \"Match containers\" on the Resources tab, map container names in the project settings, or label containers with nodos.project to detect crashes and restarts.",
 			})
 		} else if len(unhealthyCtrs) > 0 {
 			checks = append(checks, ProjectAuditCheck{
@@ -509,6 +472,10 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 			})
 		}
 
+		if chk := containerHardeningCheck(linkedRecords); chk != nil {
+			checks = append(checks, *chk)
+		}
+
 		// 8. Database Backup Hygiene
 		allDBs, _ := s.store.ListDatabases(ctx)
 		var projectDBs int
@@ -530,7 +497,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 				Title:    "Database Backup Hygiene",
 				Status:   "warn",
 				Detail:   "No database is linked to this project in Nodos Databases.",
-				Fix:      "Click Auto-Detect Databases above (or register your Postgres/MySQL/Redis/SQLite under Databases) to track health and automated backups.",
+				Fix:      "Press \"Find databases\" on the Resources tab (or register your Postgres/MySQL/Redis/SQLite under Databases) to track health and automated backups.",
 			})
 		} else if len(staleBackups) > 0 {
 			checks = append(checks, ProjectAuditCheck{
@@ -553,7 +520,13 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 
 		// 9. Runtime Errors & API 5xx Rate
 		apiMetrics, _ := s.store.ListAPIMetrics(ctx, p.ID)
-		errGroups, _ := s.store.ListErrorGroups(ctx, p.ID)
+		allGroups, _ := s.store.ListErrorGroups(ctx, p.ID)
+		errGroups := allGroups[:0]
+		for _, g := range allGroups {
+			if g.ResolvedAt == nil {
+				errGroups = append(errGroups, g)
+			}
+		}
 		var totalReqs, total5xx int64
 		for _, m := range apiMetrics {
 			totalReqs += m.TotalCount
@@ -579,7 +552,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 				Title:    "Runtime Errors & API 5xx Rate",
 				Status:   "warn",
 				Detail:   fmt.Sprintf("%d recorded error group(s), %.1f%% API 5xx rate.", len(errGroups), errRate),
-				Fix:      "Review recent error groups and add defensive validation or error handling on failing routes.",
+				Fix:      "Open APIs & Errors, fix the cause, and press Resolve. A resolved error comes back if it happens again.",
 			})
 		} else {
 			checks = append(checks, ProjectAuditCheck{
@@ -599,7 +572,7 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 			checks = append(checks, ProjectAuditCheck{
 				ID:       "deploy_hygiene",
 				Category: "Maintenance",
-				Title:    "Secrets Vault & Release Hygiene",
+				Title:    "Secrets and release setup",
 				Status:   "fail",
 				Detail:   fmt.Sprintf("Latest deployment (%s) ended with status failed.", deps[0].CommitSHA),
 				Fix:      "Review the latest Deploy Output log or roll back to the previous working commit.",
@@ -608,16 +581,16 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 			checks = append(checks, ProjectAuditCheck{
 				ID:       "deploy_hygiene",
 				Category: "Maintenance",
-				Title:    "Secrets Vault & Release Hygiene",
+				Title:    "Secrets and release setup",
 				Status:   "warn",
 				Detail:   fmt.Sprintf("%d encrypted secret(s) stored in vault; Git repository: %s.", len(secrets), nonEmptyOr(p.RepoURL, "unset")),
-				Fix:      "Store production API keys/DB credentials in the encrypted Secrets Vault instead of hardcoding them in code, and link your Git repository.",
+				Fix:      "Store production API keys/DB credentials on the Secrets tab, encrypted, instead of hardcoding them in code, and link your Git repository.",
 			})
 		} else {
 			checks = append(checks, ProjectAuditCheck{
 				ID:       "deploy_hygiene",
 				Category: "Maintenance",
-				Title:    "Secrets Vault & Release Hygiene",
+				Title:    "Secrets and release setup",
 				Status:   "pass",
 				Detail:   fmt.Sprintf("%d encrypted secret(s) tracked, Git repo linked, and release history healthy.", len(secrets)),
 			})
@@ -627,48 +600,98 @@ func (s *Server) runProjectAudit(ctx context.Context, p *store.Project) ProjectA
 		checks = append(checks, s.inspectProjectChecks(ctx, p)...)
 	}
 
-	score := 100
-	var summary ProjectAuditSummary
-	for _, c := range checks {
-		switch c.Status {
-		case "pass":
-			summary.Pass++
-		case "warn":
-			summary.Warn++
-			score -= 7
-		case "fail":
-			summary.Fail++
-			score -= 18
-		}
-	}
-	if score < 0 {
-		score = 0
-	}
-	grade := "F"
-	switch {
-	case score >= 90:
-		grade = "A"
-	case score >= 80:
-		grade = "B"
-	case score >= 70:
-		grade = "C"
-	case score >= 55:
-		grade = "D"
-	}
-
 	report := ProjectAuditReport{
-		Score:     score,
-		Grade:     grade,
+		Version:   auditVersion,
 		CheckedAt: time.Now().UTC(),
 		AppURL:    baseURL,
-		Summary:   summary,
 		Checks:    checks,
 	}
+	s.scoreReport(ctx, p.ID, &report)
+	_ = s.store.AddAuditScore(ctx, p.ID, store.AuditScore{At: report.CheckedAt, Score: report.Score, Warn: report.Summary.Warn, Fail: report.Summary.Fail})
 	if raw, merr := json.Marshal(report); merr == nil {
 		_ = s.store.SaveProjectAudit(ctx, p.ID, report.Score, string(raw))
 		_ = s.store.EvaluateCompliance(ctx)
 	}
 	return report
+}
+
+// scoreReport marks accepted risks and computes the summary, score and grade.
+func (s *Server) scoreReport(ctx context.Context, projectID string, rep *ProjectAuditReport) {
+	dismissed, _ := s.store.ActiveDismissals(ctx)
+	rep.Score, rep.Summary = 100, ProjectAuditSummary{}
+	for i := range rep.Checks {
+		c := &rep.Checks[i]
+		d, accepted := dismissed[auditKey(projectID, c.ID)]
+		c.Accepted, c.AcceptedReason = accepted && c.Status != "pass", ""
+		switch {
+		case c.Status == "pass":
+			rep.Summary.Pass++
+		case c.Accepted:
+			c.AcceptedReason = d.Reason
+			rep.Summary.Accepted++
+		case c.Status == "fail":
+			rep.Summary.Fail++
+			rep.Score -= 18
+		case c.Minor:
+			rep.Summary.Warn++
+			rep.Score -= 3
+		default:
+			rep.Summary.Warn++
+			rep.Score -= 7
+		}
+	}
+	rep.Score = max(rep.Score, 0)
+	switch {
+	case rep.Score >= 90:
+		rep.Grade = "A"
+	case rep.Score >= 80:
+		rep.Grade = "B"
+	case rep.Score >= 70:
+		rep.Grade = "C"
+	case rep.Score >= 55:
+		rep.Grade = "D"
+	default:
+		rep.Grade = "F"
+	}
+}
+
+// uptimeCheck reports the uptime monitors linked to a project.
+func (s *Server) uptimeCheck(ctx context.Context, p *store.Project) ProjectAuditCheck {
+	c := ProjectAuditCheck{ID: "synthetic_uptime", Category: "Reliability", Title: "24/7 Uptime Monitor"}
+	endpoints, _ := s.store.ListAPIEndpoints(ctx)
+	uptime, _ := s.store.UptimeSummaries(ctx, time.Now())
+	total, worst := 0, 101.0
+	var down []string
+	for _, ep := range endpoints {
+		if ep.ProjectID != p.ID || ep.Paused {
+			continue
+		}
+		total++
+		if ep.Status == "down" {
+			down = append(down, ep.Name+": "+nonEmptyOr(ep.LastError, "no answer"))
+		}
+		if u, ok := uptime[ep.ID]; ok && u.Pct7d >= 0 {
+			worst = min(worst, u.Pct7d)
+		}
+	}
+	switch {
+	case total == 0:
+		c.Status = "warn"
+		c.Detail = "No uptime monitor is running for this project."
+		c.Fix = "Press \"Find checks\" on the Resources tab, or add the App URL under APIs, so Nodos checks it around the clock."
+	case len(down) > 0:
+		c.Status = "fail"
+		c.Detail = "Down right now: " + strings.Join(down, "; ") + "."
+		c.Fix = "Open APIs to see when it started and what the server answered."
+	case worst < 99:
+		c.Status = "warn"
+		c.Detail = fmt.Sprintf("%d monitor(s) up now, but the weakest was up only %.2f%% of the last 7 days.", total, worst)
+		c.Fix = "Open APIs and look at the outage list for a pattern, such as a restart at the same hour."
+	default:
+		c.Status = "pass"
+		c.Detail = fmt.Sprintf("%d uptime monitor(s) running, none down.", total)
+	}
+	return c
 }
 
 func probeSensitivePath(ctx context.Context, client *http.Client, targetURL string) (body string, status int, ok bool) {
@@ -682,7 +705,7 @@ func probeSensitivePath(ctx context.Context, client *http.Client, targetURL stri
 		return "", 0, false
 	}
 	defer resp.Body.Close()
-	buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	buf, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	return string(buf), resp.StatusCode, true
 }
 

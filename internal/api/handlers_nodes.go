@@ -1,7 +1,10 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -235,8 +238,11 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		u, uerr := s.store.GetUserByID(r.Context(), claims.UserID)
-		if uerr != nil || !auth.VerifyPassword(password, u.PasswordHash) {
+		if uerr != nil {
 			writeError(w, http.StatusUnauthorized, "invalid account password")
+			return
+		}
+		if !s.confirmPassword(w, u, password, "invalid account password") {
 			return
 		}
 	default:
@@ -296,9 +302,32 @@ func (s *Server) handleDownloadAgentBinary(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if strings.HasSuffix(r.URL.Path, ".sha256") {
+		sum, err := fileSHA256(found)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not read the agent binary")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = fmt.Fprintf(w, "%s  %s\n", sum, binName)
+		return
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, binName))
 	http.ServeFile(w, r, found)
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
@@ -313,6 +342,7 @@ set -eu
 
 SERVER="%s"
 TOKEN=""
+UPDATE=0
 NODE_NAME="$(hostname)"
 
 while [ "$#" -gt 0 ]; do
@@ -320,12 +350,18 @@ while [ "$#" -gt 0 ]; do
     --server) SERVER="$2"; shift 2 ;;
     --token) TOKEN="$2"; shift 2 ;;
     --node-name) NODE_NAME="$2"; shift 2 ;;
+    --update) UPDATE=1; shift ;;
     *) shift ;;
   esac
 done
 
 SERVER="${SERVER%%/}"
-if [ -z "$TOKEN" ]; then
+if [ "$UPDATE" = 1 ]; then
+  if [ ! -f /etc/nodos/agent.json ]; then
+    echo "Error: /etc/nodos/agent.json not found, so there is no agent to update here. Run the install command from the dashboard instead." >&2
+    exit 1
+  fi
+elif [ -z "$TOKEN" ]; then
   echo "Error: --token is required" >&2
   exit 1
 fi
@@ -339,20 +375,46 @@ esac
 
 BIN_PATH="/usr/local/bin/nodos-agent"
 DOWNLOAD_URL="${SERVER}/downloads/nodos-agent-linux-${BIN_ARCH}"
-echo "[nodos-agent] Enrolling node '$NODE_NAME' ($BIN_ARCH) to $SERVER..."
 echo "[nodos-agent] Downloading agent binary from $DOWNLOAD_URL..."
 
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL "$DOWNLOAD_URL" -o "${BIN_PATH}.tmp"
-elif command -v wget >/dev/null 2>&1; then
-  wget -qO "${BIN_PATH}.tmp" "$DOWNLOAD_URL"
+fetch() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$1" -o "$2"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$2" "$1"
+  else
+    echo "Error: curl or wget is required to download nodos-agent" >&2
+    exit 1
+  fi
+}
+trap 'rm -f "${BIN_PATH}.tmp" "${BIN_PATH}.sha256"' EXIT
+fetch "$DOWNLOAD_URL" "${BIN_PATH}.tmp"
+fetch "${DOWNLOAD_URL}.sha256" "${BIN_PATH}.sha256"
+WANT="$(cut -d' ' -f1 "${BIN_PATH}.sha256")"
+if command -v sha256sum >/dev/null 2>&1; then
+  GOT="$(sha256sum "${BIN_PATH}.tmp" | cut -d' ' -f1)"
+  if [ -z "$WANT" ] || [ "$WANT" != "$GOT" ]; then
+    echo "Error: the download is damaged (checksum mismatch). Nothing was changed, please try again." >&2
+    exit 1
+  fi
 else
-  echo "Error: curl or wget is required to download nodos-agent" >&2
-  exit 1
+  echo "[nodos-agent] sha256sum is not installed, skipping the checksum test."
 fi
 
 chmod 0755 "${BIN_PATH}.tmp"
 mv -f "${BIN_PATH}.tmp" "$BIN_PATH"
+
+if [ "$UPDATE" = 1 ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl restart nodos-agent
+    echo "[nodos-agent] Updated and restarted."
+  else
+    echo "[nodos-agent] Updated $BIN_PATH. Restart the agent process to use it."
+  fi
+  exit 0
+fi
+
+echo "[nodos-agent] Enrolling node '$NODE_NAME' ($BIN_ARCH) to $SERVER..."
 
 mkdir -p /etc/nodos
 "$BIN_PATH" --server "$SERVER" --token "$TOKEN" --node-name "$NODE_NAME" --config /etc/nodos/agent.json --enroll-only

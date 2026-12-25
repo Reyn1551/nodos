@@ -31,6 +31,7 @@ type VPSNode struct {
 	SystemdUnits  []protocol.SystemdUnit `json:"systemd_units,omitempty"`
 	CronJobs      []protocol.CronJob     `json:"cron_jobs,omitempty"`
 	Updates       *protocol.UpdateStatus `json:"updates,omitempty"`
+	Security      *protocol.HostSecurity `json:"security,omitempty"`
 	ContainersCnt int                    `json:"containers_count"`
 	LastSeenAt    *time.Time             `json:"last_seen_at,omitempty"`
 	CreatedAt     time.Time              `json:"created_at"`
@@ -49,6 +50,7 @@ type NodeMetricPoint struct {
 	Time         time.Time `json:"time"`
 	NodeID       string    `json:"node_id"`
 	CPUPct       float64   `json:"cpu_pct"`
+	CPUMaxPct    float64   `json:"cpu_max_pct"`
 	MemUsedBytes uint64    `json:"mem_used_bytes"`
 	MemTotal     uint64    `json:"mem_total_bytes"`
 	DiskUsedPct  float64   `json:"disk_used_pct"`
@@ -100,6 +102,8 @@ type ContainerRecord struct {
 	Restarts    int       `json:"restarts"`
 	ProjectID   string    `json:"project_id,omitempty"`
 	UpdatedAt   time.Time `json:"updated_at"`
+
+	Security *protocol.ContainerSecurity `json:"security,omitempty"`
 }
 
 type DatabaseRecord struct {
@@ -181,7 +185,11 @@ type APIEndpoint struct {
 	LastLatencyMs  float64    `json:"last_latency_ms"`
 	SSLExpiresAt   *time.Time `json:"ssl_expires_at,omitempty"`
 	LastCheckedAt  *time.Time `json:"last_checked_at,omitempty"`
+	LastError      string     `json:"last_error,omitempty"`
+	Paused         bool       `json:"paused"`
 	CreatedAt      time.Time  `json:"created_at"`
+
+	Uptime *UptimeSummary `json:"uptime,omitempty"`
 }
 
 type APIMetricAggregate struct {
@@ -208,6 +216,8 @@ type ErrorGroup struct {
 	Stacktrace  string    `json:"stacktrace"`
 	CommitSHA   string    `json:"commit_sha"`
 	LastSeenAt  time.Time `json:"last_seen_at"`
+
+	ResolvedAt *time.Time `json:"resolved_at,omitempty"`
 }
 
 type AlertRule struct {

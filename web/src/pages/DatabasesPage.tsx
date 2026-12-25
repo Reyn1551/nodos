@@ -1,691 +1,442 @@
 import { useEffect, useState } from 'react'
-import { Database, Download, Play, Plus, Activity, Trash2 } from 'lucide-react'
-import { DBBackup, DatabaseRecord, Project, VPSNode } from '../types'
-import { BackupProgress, BackupRow } from '../components/BackupRow'
+import { Database, Play, Plus, Trash2 } from 'lucide-react'
+import { DatabaseRecord, Project, VPSNode } from '../types'
 import { apiFetch, formatBytes, timeAgo } from '../lib/api'
-import { StatusBadge } from '../components/Charts'
+import { navigate } from '../lib/route'
+import { Meter, StatusBadge } from '../components/Charts'
 import { ConfirmModal } from '../components/ConfirmModal'
+import { DatabaseBackups } from '../components/DatabaseBackups'
+import { btnDanger, btnPrimary, btnSecondary, cardCls, Field, inputCls, Modal, Notice, PageHeader, pillCls, Segmented, Spinner, Tone } from '../components/ui'
 
 interface DatabasesPageProps {
   databases: DatabaseRecord[]
   nodes: VPSNode[]
   projects: Project[]
-  onRefresh: () => void
+  selected: string
+  tab: string
+  canManage: boolean
+  onRefresh: () => Promise<void>
 }
 
-export function DatabasesPage({
-  databases,
-  nodes,
-  projects,
-  onRefresh,
-}: DatabasesPageProps) {
-  const [selectedId, setSelectedId] = useState(databases[0]?.id || '')
-  const [projectFilter, setProjectFilter] = useState<string>('all')
-  const [backups, setBackups] = useState<DBBackup[]>([])
-  const [tab, setTab] = useState<'backups' | 'query'>('backups')
-  const [sqlText, setSqlText] = useState('SELECT table_name FROM information_schema.tables LIMIT 20;')
-  const [sqlResult, setSqlResult] = useState('')
-  const [restoreTarget, setRestoreTarget] = useState<DBBackup | null>(null)
-  const [backingUp, setBackingUp] = useState(false)
-  const [backupElapsedSec, setBackupElapsedSec] = useState(0)
-  const [cronInput, setCronInput] = useState('')
-  const [savingCron, setSavingCron] = useState(false)
-  const [nextRun, setNextRun] = useState('')
-  const [deleteTarget, setDeleteTarget] = useState<DatabaseRecord | null>(null)
-  const [msg, setMsg] = useState('')
-  const [dbErr, setDbErr] = useState('')
-  const [discovering, setDiscovering] = useState(false)
-  const [checkingHealth, setCheckingHealth] = useState(false)
-  const [assigningProject, setAssigningProject] = useState(false)
+const PRESETS = [
+  { value: '', label: 'Off' },
+  { value: '0 3 * * *', label: 'Every day at 03:00' },
+  { value: '0 */6 * * *', label: 'Every 6 hours' },
+  { value: '0 * * * *', label: 'Every hour' },
+  { value: '0 3 * * 0', label: 'Every Sunday at 03:00' },
+]
 
-  // Add DB Modal
-  const [showAdd, setShowAdd] = useState(false)
-  const [name, setName] = useState('')
-  const [engine, setEngine] = useState('postgres')
-  const [nodeId, setNodeId] = useState(nodes[0]?.id || '')
-  const [projectId, setProjectId] = useState('')
-  const [dbName, setDbName] = useState('')
-  const [username, setUsername] = useState('postgres')
-  const [password, setPassword] = useState('')
+export function DatabasesPage({ databases, nodes, projects, selected, tab: rawTab, canManage, onRefresh }: DatabasesPageProps) {
+  const tab = rawTab === 'query' ? 'query' : 'backups'
+  const [filter, setFilter] = useState('all')
+  const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null)
+  const [scanning, setScanning] = useState(false)
+  const [adding, setAdding] = useState(false)
+  const [removing, setRemoving] = useState<DatabaseRecord | null>(null)
 
-  const projectMap = new Map(projects.map((p) => [p.id, p]))
-  const filteredDBs = databases.filter((d) => {
-    if (projectFilter === 'all') return true
-    if (projectFilter === 'unassigned') return !d.project_id || !projectMap.has(d.project_id)
-    return d.project_id === projectFilter
-  })
+  const names = new Map(projects.map((p) => [p.id, p.name]))
+  const groupOf = (d: DatabaseRecord) => (d.project_id && names.has(d.project_id) ? d.project_id : 'none')
+  const count = (key: string) => databases.filter((d) => groupOf(d) === key).length
+  const shown = databases.filter((d) => filter === 'all' || groupOf(d) === filter)
+  const db = databases.find((d) => d.id === selected) || shown[0]
 
-  useEffect(() => {
-    if (filteredDBs.length > 0 && !filteredDBs.some((d) => d.id === selectedId)) {
-      setSelectedId(filteredDBs[0].id)
-    } else if (filteredDBs.length === 0) {
-      setSelectedId('')
-      setBackups([])
-    }
-  }, [databases, projectFilter, selectedId])
-
-  const selectedDB = filteredDBs.find((d) => d.id === selectedId) || null
-
-  useEffect(() => {
-    setCronInput(selectedDB?.backup_cron || '')
-  }, [selectedDB?.id, selectedDB?.backup_cron])
-
-  const loadBackups = async (id: string) => {
-    if (!id) return
-    const res = await apiFetch<{ items: DBBackup[] }>(`/api/v1/databases/${id}/backups`)
-    setBackups(res.items || [])
-  }
-
-  useEffect(() => {
-    if (selectedId) loadBackups(selectedId).catch(() => {})
-    setNextRun('')
-  }, [selectedId])
-
-  const handleDiscoverDatabases = async () => {
-    setDbErr('')
-    setMsg('')
-    setDiscovering(true)
+  const discover = async () => {
+    setScanning(true)
+    setMsg(null)
     try {
-      const res = await apiFetch<{ added_count: number; total_count: number }>(
-        '/api/v1/databases/discover',
-        { method: 'POST' }
-      )
-      setMsg(`Auto-detected ${res.added_count} new database(s) · ${res.total_count} monitored.`)
-      onRefresh()
+      const res = await apiFetch<{ added_count: number; total_count: number }>('/api/v1/databases/discover', { method: 'POST' })
+      await onRefresh()
+      setMsg({ tone: 'ok', text: `${res.added_count} added, ${res.total_count} in total.` })
     } catch (err: any) {
-      setDbErr(err?.message || 'Failed to auto-detect databases')
+      setMsg({ tone: 'error', text: err.message })
     } finally {
-      setDiscovering(false)
+      setScanning(false)
     }
   }
 
-  const handleCheckHealth = async () => {
-    if (!selectedDB) return
-    setDbErr('')
-    setMsg('')
-    setCheckingHealth(true)
+  const assign = async (projectId: string) => {
+    if (!db) return
+    setMsg(null)
     try {
-      const res = await apiFetch<{ database: DatabaseRecord; health?: { detail?: string; status?: string } }>(
-        `/api/v1/databases/${selectedDB.id}/health`,
-        { method: 'POST' }
-      )
-      setMsg(res.health?.detail || `Status: ${res.database.status}`)
-      onRefresh()
+      await apiFetch(`/api/v1/databases/${db.id}/project`, { method: 'PATCH', body: JSON.stringify({ project_id: projectId }) })
+      await onRefresh()
     } catch (err: any) {
-      setDbErr(err?.message || 'Live database health check failed')
-    } finally {
-      setCheckingHealth(false)
+      setMsg({ tone: 'error', text: err.message })
     }
   }
-
-  const handleAssignProject = async (nextProjectId: string) => {
-    if (!selectedDB) return
-    setDbErr('')
-    setMsg('')
-    setAssigningProject(true)
-    try {
-      await apiFetch(`/api/v1/databases/${selectedDB.id}/project`, {
-        method: 'PATCH',
-        body: JSON.stringify({ project_id: nextProjectId }),
-      })
-      setMsg(nextProjectId ? 'Database project link updated.' : 'Database unlinked from project.')
-      onRefresh()
-    } catch (err: any) {
-      setDbErr(err?.message || 'Failed to update database project link')
-    } finally {
-      setAssigningProject(false)
-    }
-  }
-
-  const handleDeleteDB = async () => {
-    if (!deleteTarget) return
-    setDbErr('')
-    setMsg('')
-    try {
-      await apiFetch(`/api/v1/databases/${deleteTarget.id}`, { method: 'DELETE' })
-      setMsg(`Removed database registration "${deleteTarget.name}".`)
-      setDeleteTarget(null)
-      onRefresh()
-    } catch (err: any) {
-      setDbErr(err?.message || 'Failed to delete database')
-    }
-  }
-
-  const handleCreateDB = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setDbErr('')
-    try {
-      await apiFetch('/api/v1/databases', {
-        method: 'POST',
-        body: JSON.stringify({
-          name,
-          engine,
-          node_id: nodeId,
-          project_id: projectId,
-          db_name: dbName,
-          username,
-          password,
-        }),
-      })
-      setShowAdd(false)
-      setName('')
-      setDbName('')
-      setPassword('')
-      onRefresh()
-    } catch (err: any) {
-      setDbErr(err?.message || 'Failed to register database')
-    }
-  }
-
-  const triggerBackup = async () => {
-    if (!selectedDB) return
-    setDbErr('')
-    setMsg('')
-    setBackupElapsedSec(0)
-    setBackingUp(true)
-    try {
-      const res = await apiFetch<{ backup?: DBBackup }>(
-        `/api/v1/databases/${selectedDB.id}/backups`,
-        { method: 'POST' }
-      )
-      if (res.backup?.status === 'failed') {
-        setDbErr(res.backup.error_msg || 'Backup snapshot failed.')
-      } else {
-        const sizeLabel = res.backup?.size_bytes ? ` (${formatBytes(res.backup.size_bytes)})` : ''
-        setMsg(`Backup created${res.backup?.verified ? ' and verified' : ''}${sizeLabel}.`)
-      }
-      onRefresh()
-    } catch (err: any) {
-      setDbErr('Backup failed: ' + err.message)
-    } finally {
-      setBackingUp(false)
-      await loadBackups(selectedDB.id).catch(() => {})
-    }
-  }
-
-  useEffect(() => {
-    if (!backingUp) return
-    setBackupElapsedSec(0)
-    const id = window.setInterval(() => {
-      setBackupElapsedSec((s) => s + 1)
-    }, 1000)
-    return () => window.clearInterval(id)
-  }, [backingUp])
-
-  const saveSchedule = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!selectedDB) return
-    setDbErr('')
-    setMsg('')
-    setSavingCron(true)
-    try {
-      const res = await apiFetch<{ next_run?: string }>(`/api/v1/databases/${selectedDB.id}/schedule`, {
-        method: 'PATCH',
-        body: JSON.stringify({ backup_cron: cronInput.trim() }),
-      })
-      setNextRun(res.next_run || '')
-      setMsg(cronInput.trim() ? 'Backup schedule saved.' : 'Automatic backups turned off.')
-      onRefresh()
-    } catch (err: any) {
-      setDbErr('Schedule not saved: ' + err.message)
-    } finally {
-      setSavingCron(false)
-    }
-  }
-
-  const runReadOnlyQuery = async () => {
-    if (!selectedDB) return
-    setSqlResult('')
-    try {
-      const res = await apiFetch<{ stdout?: string; error?: string }>(
-        `/api/v1/databases/${selectedDB.id}/query`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ query: sqlText }),
-        }
-      )
-      setSqlResult(res.stdout || res.error || 'Query executed.')
-    } catch (err: any) {
-      setSqlResult('Blocked / Error: ' + err.message)
-    }
-  }
-
-  const unassignedCount = databases.filter((d) => !d.project_id || !projectMap.has(d.project_id)).length
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-medium tracking-tight text-ink-primary sm:text-3xl">
-            Database Center <span className="text-ink-display-muted">({databases.length})</span>
-          </h1>
-          <p className="text-sm text-ink-secondary">
-            Auto-detected databases per project, live health checks, encrypted backups, rollback, and read-only SQL inspection.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={handleDiscoverDatabases}
-            disabled={discovering}
-            className="inline-flex items-center gap-1.5 rounded-[14px] border border-hairline bg-canvas px-4 py-2 text-xs font-semibold text-ink-primary transition hover:bg-surface-tile disabled:opacity-50"
-          >
-            <Database className={`h-3.5 w-3.5 text-vermilion ${discovering ? 'animate-spin' : ''}`} />
-            {discovering ? 'Scanning...' : 'Auto-Detect Databases'}
-          </button>
-          <button
-            onClick={() => {
-              setDbErr('')
-              setShowAdd(true)
-            }}
-            className="inline-flex items-center gap-1.5 rounded-[14px] bg-vermilion px-4 py-2 text-xs font-semibold text-white"
-          >
-            <Plus className="h-3.5 w-3.5" /> Register Database
-          </button>
-        </div>
-      </div>
-
-      {dbErr && !showAdd && (
-        <div className="rounded-[16px] border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
-          {dbErr}
-        </div>
-      )}
-      {msg && (
-        <div className="rounded-[16px] bg-emerald/15 px-4 py-3 text-xs font-medium text-[#1b7a46]">
-          {msg}
-        </div>
-      )}
-
-      {/* Project Filter Pills */}
-      <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto rounded-full bg-surface-tile p-1 text-xs font-medium">
-        <button
-          onClick={() => setProjectFilter('all')}
-          className={`shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 transition ${
-            projectFilter === 'all' ? 'bg-canvas font-semibold text-ink-primary shadow-xs' : 'text-ink-secondary'
-          }`}
-        >
-          All Projects ({databases.length})
-        </button>
-        {projects.map((p) => {
-          const cnt = databases.filter((d) => d.project_id === p.id).length
-          return (
-            <button
-              key={p.id}
-              onClick={() => setProjectFilter(p.id)}
-              className={`shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 transition ${
-                projectFilter === p.id ? 'bg-canvas font-semibold text-ink-primary shadow-xs' : 'text-ink-secondary'
-              }`}
-            >
-              {p.name} ({cnt})
+      <PageHeader
+        title="Databases"
+        count={databases.length}
+        actions={
+          <>
+            <button onClick={discover} disabled={scanning} className={btnSecondary}>
+              {scanning ? <Spinner /> : <Database className="h-4 w-4" aria-hidden="true" />} Find databases
             </button>
+            <button onClick={() => setAdding(true)} className={btnPrimary}>
+              <Plus className="h-4 w-4" aria-hidden="true" /> Add database
+            </button>
+          </>
+        }
+      >
+        Encrypted backups that are read back and checked, restores you can undo, and read-only SQL.
+      </PageHeader>
+
+      {msg && (
+        <Notice tone={msg.tone} onClose={() => setMsg(null)}>
+          {msg.text}
+        </Notice>
+      )}
+
+      {databases.length === 0 && <div className={`${cardCls} text-sm text-ink-secondary`}>No database yet. "Find databases" looks for Postgres, MySQL, MariaDB, Redis and MongoDB containers on your servers.</div>}
+
+      {databases.length > 0 && projects.length > 0 && (
+        <Segmented
+          label="Project"
+          value={filter}
+          onChange={setFilter}
+          options={[
+            { value: 'all', label: `All (${databases.length})` },
+            ...projects.filter((p) => count(p.id) > 0).map((p) => ({ value: p.id, label: `${p.name} (${count(p.id)})` })),
+            ...(count('none') > 0 ? [{ value: 'none', label: `No project (${count('none')})` }] : []),
+          ]}
+        />
+      )}
+
+      <ul className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {shown.map((d) => {
+          const active = d.id === db?.id
+          const old = !d.last_backup_at || Date.now() - new Date(d.last_backup_at).getTime() > 36 * 3600 * 1000
+          return (
+            <li key={d.id}>
+              <button
+                type="button"
+                aria-pressed={active}
+                onClick={() => navigate('databases', d.id, tab === 'query' ? 'query' : '')}
+                className={`flex h-full w-full flex-col gap-3 rounded-[24px] border bg-canvas p-4 text-left transition sm:p-5 ${active ? 'border-ink-primary shadow-card-float' : 'border-hairline hover:border-ink-micro'}`}
+              >
+                <span className="flex items-start justify-between gap-2">
+                  <span className="min-w-0">
+                    <span className="block truncate font-semibold">{d.name}</span>
+                    <span className="block truncate font-mono text-xs text-ink-secondary">
+                      {d.engine}, {d.db_name} on {d.node_name || d.node_id}
+                    </span>
+                  </span>
+                  <StatusBadge status={d.status} />
+                </span>
+                {d.max_conns > 0 && <Meter label="Connections" detail={`${d.active_conns} of ${d.max_conns}`} pct={(d.active_conns / d.max_conns) * 100} />}
+                <span className="mt-auto flex flex-wrap items-center gap-2 border-t border-hairline pt-2 text-xs text-ink-secondary">
+                  <span className={pillCls}>{names.get(d.project_id || '') || 'no project'}</span>
+                  <span>{formatBytes(d.size_bytes)}</span>
+                  <span className={`ml-auto ${old ? 'font-semibold text-warn-ink' : ''}`}>{d.last_backup_at ? `backed up ${timeAgo(d.last_backup_at)}` : 'never backed up'}</span>
+                </span>
+              </button>
+            </li>
           )
         })}
-        {unassignedCount > 0 && (
-          <button
-            onClick={() => setProjectFilter('unassigned')}
-            className={`shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 transition ${
-              projectFilter === 'unassigned' ? 'bg-canvas font-semibold text-ink-primary shadow-xs' : 'text-ink-secondary'
-            }`}
-          >
-            Unassigned ({unassignedCount})
-          </button>
-        )}
-      </div>
+      </ul>
 
-      <div className="grid gap-4 md:grid-cols-3">
-        {filteredDBs.length === 0 ? (
-          <div className="col-span-full rounded-[24px] border border-hairline bg-surface-outer p-6 text-center text-sm text-ink-secondary sm:p-8">
-            No databases in this filter yet. Click <span className="font-semibold">Auto-Detect Databases</span> to scan running Postgres, MySQL, MariaDB, Redis, or MongoDB containers on your VPS.
-          </div>
-        ) : (
-          filteredDBs.map((db) => {
-            const linkedProj = db.project_id ? projectMap.get(db.project_id) : undefined
-            const connPct = db.max_conns > 0 ? Math.min(100, Math.round((db.active_conns / db.max_conns) * 100)) : 0
-            return (
-              <div
-                key={db.id}
-                onClick={() => setSelectedId(db.id)}
-                className={`min-w-0 cursor-pointer rounded-[24px] border p-4 transition sm:p-5 ${
-                  selectedId === db.id
-                    ? 'border-dark-base bg-canvas shadow-card-float'
-                    : 'border-hairline bg-canvas hover:border-ink-micro'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <Database className="h-4 w-4 shrink-0 text-vermilion" />
-                      <span className="truncate text-base font-semibold">{db.name}</span>
-                    </div>
-                    <div className="mt-1 truncate font-mono text-xs text-ink-micro">
-                      {db.engine} · {db.db_name} ({db.node_name || db.node_id})
-                    </div>
-                  </div>
-                  <StatusBadge status={db.status} />
-                </div>
-
-                {linkedProj && (
-                  <div className="mt-2">
-                    <span className="rounded-full bg-surface-tile px-2.5 py-0.5 text-[11px] font-medium text-ink-primary">
-                      {linkedProj.name}
-                    </span>
-                  </div>
-                )}
-
-                <div className="mt-4 space-y-2 text-xs">
-                  <div className="flex items-center justify-between font-mono text-[11px] text-ink-secondary">
-                    <span>Connections</span>
-                    <span>
-                      {db.active_conns}/{db.max_conns} ({connPct}%)
-                    </span>
-                  </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-surface-tile">
-                    <div
-                      className={`h-full rounded-full ${connPct >= 85 ? 'bg-vermilion' : 'bg-emerald'}`}
-                      style={{ width: `${Math.max(4, connPct)}%` }}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between font-mono text-[11px] text-ink-secondary">
-                    <span>Cache Hit</span>
-                    <span>{db.cache_hit_ratio.toFixed(1)}%</span>
-                  </div>
-                </div>
-
-                <div className="mt-3 flex justify-between border-t border-hairline pt-3 text-xs text-ink-micro">
-                  <span>Size: {formatBytes(db.size_bytes)}</span>
-                  <span>Backup: {timeAgo(db.last_backup_at)}</span>
-                </div>
-              </div>
-            )
-          })
-        )}
-      </div>
-
-      {selectedDB && (
-        <div className="min-w-0 rounded-[24px] border border-hairline bg-surface-outer p-4 sm:rounded-[32px] sm:p-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="truncate text-xl font-semibold">{selectedDB.name}</h2>
-                <StatusBadge status={selectedDB.status} />
-              </div>
-              <p className="mt-0.5 truncate font-mono text-xs text-ink-secondary">
-                {selectedDB.engine}://{selectedDB.host}:{selectedDB.port}/{selectedDB.db_name} · Cron: {selectedDB.backup_cron}
+      {db && (
+        <section aria-label={db.name} className="min-w-0 rounded-[24px] border border-hairline bg-surface-outer p-3 sm:p-6">
+          <div className="flex flex-wrap items-end justify-between gap-3 px-1">
+            <div className="min-w-0 flex-1 basis-72">
+              <h2 className="flex flex-wrap items-center gap-2.5 text-xl font-semibold sm:text-2xl">
+                <span className="min-w-0 break-words">{db.name}</span> <StatusBadge status={db.status} />
+              </h2>
+              <p className="mt-1 break-words font-mono text-xs text-ink-secondary">
+                {db.engine}, {db.host}
+                {db.port > 0 && `:${db.port}`}, {db.db_name}
+                {db.cache_hit_ratio > 0 && `, cache hit ${db.cache_hit_ratio.toFixed(1)}%`}
               </p>
             </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={selectedDB.project_id || ''}
-                disabled={assigningProject}
-                onChange={(e) => handleAssignProject(e.target.value)}
-                className="rounded-full border border-hairline bg-canvas px-3 py-1.5 text-xs font-medium text-ink-primary"
-              >
-                <option value="">Unassigned Project</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                onClick={handleCheckHealth}
-                disabled={checkingHealth}
-                className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-canvas px-3.5 py-1.5 text-xs font-semibold text-ink-primary hover:bg-surface-tile disabled:opacity-50"
-              >
-                <Activity className={`h-3.5 w-3.5 text-emerald ${checkingHealth ? 'animate-spin' : ''}`} />
-                {checkingHealth ? 'Checking...' : 'Check Live Health'}
-              </button>
-              <button
-                onClick={() => setDeleteTarget(selectedDB)}
-                title="Delete database registration"
-                className="inline-flex items-center gap-1 rounded-full border border-hairline bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary hover:border-vermilion/40 hover:text-vermilion"
-              >
-                <Trash2 className="h-3.5 w-3.5" /> Delete
-              </button>
-              <div className="flex rounded-full bg-surface-tile p-1 text-xs font-medium">
-                <button
-                  onClick={() => setTab('backups')}
-                  className={`min-h-11 rounded-full px-3.5 ${
-                    tab === 'backups'
-                      ? 'bg-canvas font-semibold text-ink-primary shadow-xs'
-                      : 'text-ink-secondary'
-                  }`}
-                >
-                  Backups & Rollback
-                </button>
-                <button
-                  onClick={() => setTab('query')}
-                  className={`min-h-11 rounded-full px-3.5 ${
-                    tab === 'query'
-                      ? 'bg-canvas font-semibold text-ink-primary shadow-xs'
-                      : 'text-ink-secondary'
-                  }`}
-                >
-                  Read-Only SQL Runner
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {tab === 'backups' ? (
-            <div className="mt-5 space-y-4">
-              <div className="flex flex-wrap items-end justify-between gap-3 rounded-[20px] bg-canvas p-4">
-                <form onSubmit={saveSchedule} className="flex min-w-0 flex-1 flex-wrap items-end gap-2">
-                  <div className="min-w-[220px] flex-1">
-                    <label htmlFor="db-cron" className="text-xs font-medium text-ink-secondary">
-                      Automatic backup schedule (cron, server time, empty = off)
-                    </label>
-                    <input
-                      id="db-cron"
-                      value={cronInput}
-                      onChange={(e) => setCronInput(e.target.value)}
-                      placeholder="0 3 * * *"
-                      list="cron-presets"
-                      className="mt-1 min-h-11 w-full rounded-[12px] border border-hairline bg-surface-tile px-3 font-mono text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
-                    />
-                    <datalist id="cron-presets">
-                      <option value="0 3 * * *">Every day at 03:00</option>
-                      <option value="0 */6 * * *">Every 6 hours</option>
-                      <option value="0 * * * *">Every hour</option>
-                      <option value="0 3 * * 0">Every Sunday at 03:00</option>
-                    </datalist>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={savingCron || cronInput.trim() === (selectedDB.backup_cron || '')}
-                    className="min-h-11 rounded-[12px] border border-hairline bg-canvas px-4 text-sm font-medium text-ink-primary transition hover:bg-surface-outer disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
-                  >
-                    {savingCron ? 'Saving' : 'Save schedule'}
-                  </button>
-                  {nextRun && <p className="w-full text-xs text-ink-secondary">Next run: {new Date(nextRun).toLocaleString()}</p>}
-                </form>
-                <button
-                  onClick={triggerBackup}
-                  disabled={backingUp}
-                  className="inline-flex min-h-11 items-center gap-1.5 rounded-[12px] bg-vermilion px-4 text-sm font-semibold text-white transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
-                >
-                  <Download className={`h-4 w-4 ${backingUp ? 'animate-bounce' : ''}`} aria-hidden="true" />{' '}
-                  {backingUp ? `Backing up (${backupElapsedSec}s)` : 'Back up now'}
-                </button>
-              </div>
-
-              {backingUp && <BackupProgress elapsedSec={backupElapsedSec} dbName={selectedDB.name} />}
-
-              <div className="rounded-[20px] bg-canvas p-4">
-                {backups.length === 0 ? (
-                  <p className="text-xs text-ink-secondary">No backup snapshots recorded yet.</p>
-                ) : (
-                  <div className="space-y-2">
-                    {backups.map((b) => (
-                      <BackupRow key={b.id} backup={b} onRestore={() => setRestoreTarget(b)} />
+            <div className="w-full sm:w-56">
+              <Field label="Project">
+                {(id) => (
+                  <select id={id} value={names.has(db.project_id || '') ? db.project_id : ''} onChange={(e) => void assign(e.target.value)} className={inputCls}>
+                    <option value="">No project</option>
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
                     ))}
-                  </div>
+                  </select>
                 )}
-              </div>
+              </Field>
             </div>
-          ) : (
-            <div className="mt-5 space-y-4">
-              <div className="rounded-[20px] border border-hairline bg-canvas p-4 text-ink-primary sm:p-5">
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-secondary">
-                  <span>Isolated Read-Only Transaction (5s timeout, max 500 rows)</span>
-                  <button
-                    onClick={runReadOnlyQuery}
-                    className="inline-flex items-center gap-1.5 rounded-[10px] bg-vermilion px-3.5 py-1.5 font-semibold text-white"
-                  >
-                    <Play className="h-3 w-3" /> Run Query
-                  </button>
-                </div>
-                <textarea
-                  value={sqlText}
-                  onChange={(e) => setSqlText(e.target.value)}
-                  rows={5}
-                  className="w-full rounded-[14px] border border-hairline bg-surface-outer p-3.5 font-mono text-xs text-ink-primary focus:outline-2 focus:outline-vermilion"
-                />
-              </div>
-
-              {sqlResult && (
-                <pre className="max-h-[280px] overflow-auto rounded-[20px] border border-hairline bg-canvas p-4 font-mono text-xs text-ink-primary">
-                  {sqlResult}
-                </pre>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {showAdd && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-[28px] border border-hairline bg-canvas p-6 shadow-card-float sm:p-7">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xl font-semibold">Register Database</h3>
-              <button
-                onClick={() => setShowAdd(false)}
-                className="rounded-[10px] bg-surface-tile px-3 py-1 text-xs font-semibold text-ink-primary hover:bg-hairline"
-              >
-                Close
+            {canManage && (
+              <button onClick={() => setRemoving(db)} className={btnDanger}>
+                <Trash2 className="h-4 w-4" aria-hidden="true" /> Remove
               </button>
-            </div>
-            <form onSubmit={handleCreateDB} className="mt-5 space-y-3">
-              <input
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Display Name (e.g. Billing Primary)"
-                className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
-              />
-              <select
-                value={engine}
-                onChange={(e) => setEngine(e.target.value)}
-                className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
-              >
-                <option value="postgres">PostgreSQL</option>
-                <option value="mysql">MySQL / MariaDB</option>
-                <option value="redis">Redis</option>
-                <option value="sqlite">SQLite</option>
-              </select>
-              <select
-                required
-                value={nodeId}
-                onChange={(e) => setNodeId(e.target.value)}
-                className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
-              >
-                <option value="">Select Host VPS Node</option>
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    {n.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={projectId}
-                onChange={(e) => setProjectId(e.target.value)}
-                className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
-              >
-                <option value="">Link to Project (optional)</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                required
-                value={dbName}
-                onChange={(e) => setDbName(e.target.value)}
-                placeholder="Database Name / File Path"
-                className="w-full rounded-[14px] bg-surface-tile px-4 py-2.5 font-mono text-sm"
-              />
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="Username"
-                  className="rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
-                />
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Password"
-                  className="rounded-[14px] bg-surface-tile px-4 py-2.5 text-sm"
-                />
-              </div>
-              {dbErr && (
-                <div className="rounded-[12px] border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                  {dbErr}
-                </div>
-              )}
-              <button
-                type="submit"
-                className="w-full rounded-[14px] bg-vermilion py-3 text-sm font-semibold text-white"
-              >
-                Save Encrypted Registration
-              </button>
-            </form>
+            )}
           </div>
-        </div>
+          <div className="mt-4">
+            <Segmented
+              label="Database details"
+              value={tab}
+              onChange={(t) => navigate('databases', db.id, t)}
+              options={[
+                { value: 'backups', label: 'Backups' },
+                { value: 'query', label: 'Read-only SQL' },
+              ]}
+            />
+          </div>
+          <div className="mt-4 space-y-4">
+            {tab === 'backups' ? (
+              <>
+                <Schedule key={db.id} db={db} onSaved={onRefresh} />
+                <div className={cardCls}>
+                  <DatabaseBackups db={db} onChanged={() => void onRefresh()} />
+                </div>
+              </>
+            ) : (
+              <Query key={db.id} db={db} />
+            )}
+          </div>
+        </section>
       )}
 
+      {adding && (
+        <AddDatabase
+          nodes={nodes}
+          projects={projects}
+          onClose={() => setAdding(false)}
+          onAdded={async (name) => {
+            setAdding(false)
+            await onRefresh()
+            setMsg({ tone: 'ok', text: `${name} was added.` })
+          }}
+        />
+      )}
       <ConfirmModal
-        open={!!restoreTarget}
-        title="Rollback Database Snapshot"
-        description={`This overwrites data in "${selectedDB?.db_name}" using backup ${restoreTarget?.file_path}. Nodos first takes a fresh backup of the current data, so you can undo this restore.`}
-        confirmWord={selectedDB?.db_name}
-        confirmLabel="Confirm Rollback"
-        onCancel={() => setRestoreTarget(null)}
+        open={!!removing}
+        title={`Remove ${removing?.name}`}
+        description="Nodos stops watching it and stops its automatic backups. The database itself is not touched."
+        confirmWord={removing?.name}
+        confirmLabel="Remove from Nodos"
+        onCancel={() => setRemoving(null)}
         onConfirm={async () => {
-          if (selectedDB && restoreTarget) {
-            try {
-              const res = await apiFetch<{ error?: string }>(`/api/v1/databases/${selectedDB.id}/restore`, {
-                method: 'POST',
-                body: JSON.stringify({
-                  backup_id: restoreTarget.id,
-                  confirm_name: selectedDB.db_name,
-                }),
-              })
-              if (res.error) {
-                setDbErr(res.error)
-              } else {
-                setMsg('Restore completed. A safety copy of the previous data is in the backup list.')
-              }
-            } catch (err: any) {
-              setDbErr('Restore failed: ' + (err?.message || 'unknown error'))
-            }
-            await loadBackups(selectedDB.id).catch(() => {})
-          }
-          setRestoreTarget(null)
+          await apiFetch(`/api/v1/databases/${removing!.id}`, { method: 'DELETE' })
+          setRemoving(null)
+          navigate('databases')
+          await onRefresh()
         }}
       />
-
-      <ConfirmModal
-        open={!!deleteTarget}
-        title="Delete Database Registration"
-        description={`Remove "${deleteTarget?.name}" (${deleteTarget?.db_name}) from Nodos monitoring? This does not drop data on your VPS.`}
-        confirmWord={deleteTarget?.name}
-        confirmLabel="Delete Registration"
-        onCancel={() => setDeleteTarget(null)}
-        onConfirm={handleDeleteDB}
-      />
     </div>
+  )
+}
+
+function Schedule({ db, onSaved }: { db: DatabaseRecord; onSaved: () => Promise<void> }) {
+  const saved = db.backup_cron || ''
+  const [cron, setCron] = useState(saved)
+  const [custom, setCustom] = useState(!PRESETS.some((p) => p.value === saved))
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null)
+
+  useEffect(() => {
+    setCron(saved)
+    setCustom(!PRESETS.some((p) => p.value === saved))
+  }, [saved])
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setMsg(null)
+    try {
+      const res = await apiFetch<{ next_run?: string }>(`/api/v1/databases/${db.id}/schedule`, { method: 'PATCH', body: JSON.stringify({ backup_cron: cron.trim() }) })
+      await onSaved()
+      setMsg({ tone: 'ok', text: res.next_run ? `Next backup: ${new Date(res.next_run).toLocaleString()}.` : 'Automatic backups are off.' })
+    } catch (err: any) {
+      setMsg({ tone: 'error', text: err.message })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form onSubmit={save} className={`${cardCls} space-y-3`}>
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="min-w-0 flex-1 basis-52 sm:max-w-xs">
+          <Field label="Automatic backup (server time)">
+            {(id) => (
+              <select
+                id={id}
+                value={custom ? 'custom' : cron}
+                onChange={(e) => {
+                  setCustom(e.target.value === 'custom')
+                  if (e.target.value !== 'custom') setCron(e.target.value)
+                }}
+                className={inputCls}
+              >
+                {PRESETS.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+                <option value="custom">Custom (cron)</option>
+              </select>
+            )}
+          </Field>
+        </div>
+        {custom && (
+          <div className="min-w-0 flex-1 basis-40 sm:max-w-56">
+            <Field label="Cron expression">{(id) => <input id={id} required value={cron} onChange={(e) => setCron(e.target.value)} placeholder="0 3 * * *" className={`${inputCls} font-mono`} />}</Field>
+          </div>
+        )}
+        <button type="submit" disabled={busy || cron.trim() === saved} className={btnSecondary}>
+          {busy && <Spinner />} Save schedule
+        </button>
+      </div>
+      {msg && <Notice tone={msg.tone}>{msg.text}</Notice>}
+    </form>
+  )
+}
+
+function starterQuery(engine: string): string {
+  if (engine === 'sqlite') return "SELECT name FROM sqlite_master WHERE type = 'table' LIMIT 20;"
+  return "SELECT table_schema, table_name FROM information_schema.tables\nWHERE table_schema NOT IN ('pg_catalog', 'information_schema') LIMIT 20;"
+}
+
+function Query({ db }: { db: DatabaseRecord }) {
+  const [sql, setSql] = useState(starterQuery(db.engine))
+  const [busy, setBusy] = useState(false)
+  const [out, setOut] = useState<{ ok: boolean; text: string } | null>(null)
+
+  const run = async () => {
+    setBusy(true)
+    try {
+      const res = await apiFetch<{ stdout?: string; error?: string }>(`/api/v1/databases/${db.id}/query`, { method: 'POST', body: JSON.stringify({ query: sql }) })
+      setOut(res.error ? { ok: false, text: res.error } : { ok: true, text: res.stdout?.trim() || 'No rows.' })
+    } catch (err: any) {
+      setOut({ ok: false, text: err.message })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        void run()
+      }}
+      className={`${cardCls} space-y-3`}
+    >
+      <Field label="SQL" hint="Reads only, stops after 5 seconds, returns at most 500 rows. Ctrl+Enter runs it.">
+        {(id) => (
+          <textarea
+            id={id}
+            rows={5}
+            spellCheck={false}
+            value={sql}
+            onChange={(e) => setSql(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !busy) {
+                e.preventDefault()
+                void run()
+              }
+            }}
+            className="w-full rounded-[12px] border border-hairline bg-surface-outer p-3 font-mono text-sm text-ink-primary"
+          />
+        )}
+      </Field>
+      <button type="submit" disabled={busy || !sql.trim()} className={btnPrimary}>
+        {busy ? <Spinner /> : <Play className="h-4 w-4" aria-hidden="true" />} Run
+      </button>
+      {out && !out.ok && <Notice tone="error">{out.text}</Notice>}
+      {out?.ok && (
+        <pre tabIndex={0} aria-label="Query result" className="max-h-96 overflow-auto rounded-[12px] border border-hairline bg-surface-outer p-3 font-mono text-xs">
+          {out.text}
+        </pre>
+      )}
+    </form>
+  )
+}
+
+function AddDatabase({ nodes, projects, onClose, onAdded }: { nodes: VPSNode[]; projects: Project[]; onClose: () => void; onAdded: (name: string) => Promise<void> }) {
+  const [form, setForm] = useState({ name: '', engine: 'postgres', node_id: nodes[0]?.id || '', project_id: '', db_name: '', username: 'postgres', password: '' })
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setForm({ ...form, [k]: e.target.value })
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      await apiFetch('/api/v1/databases', { method: 'POST', body: JSON.stringify(form) })
+      await onAdded(form.name)
+    } catch (err: any) {
+      setError(err.message)
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal title="Add a database" onClose={onClose}>
+      <form onSubmit={submit} className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <Field label="Name">{(id) => <input id={id} data-autofocus required value={form.name} onChange={set('name')} placeholder="Shop production" className={inputCls} />}</Field>
+        <Field label="Engine">
+          {(id) => (
+            <select id={id} value={form.engine} onChange={set('engine')} className={inputCls}>
+              <option value="postgres">PostgreSQL</option>
+              <option value="mysql">MySQL or MariaDB</option>
+              <option value="redis">Redis</option>
+              <option value="sqlite">SQLite</option>
+            </select>
+          )}
+        </Field>
+        <Field label="Server">
+          {(id) => (
+            <select id={id} required value={form.node_id} onChange={set('node_id')} className={inputCls}>
+              <option value="">Choose a server</option>
+              {nodes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
+        <Field label="Project (optional)">
+          {(id) => (
+            <select id={id} value={form.project_id} onChange={set('project_id')} className={inputCls}>
+              <option value="">No project</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
+        <div className="sm:col-span-2">
+          <Field label={form.engine === 'sqlite' ? 'File path on the server' : 'Database name'}>{(id) => <input id={id} required value={form.db_name} onChange={set('db_name')} className={`${inputCls} font-mono`} />}</Field>
+        </div>
+        {form.engine !== 'sqlite' && (
+          <>
+            <Field label="User">{(id) => <input id={id} autoComplete="off" value={form.username} onChange={set('username')} className={`${inputCls} font-mono`} />}</Field>
+            <Field label="Password" hint="Stored encrypted.">
+              {(id) => <input id={id} type="password" autoComplete="new-password" value={form.password} onChange={set('password')} className={`${inputCls} font-mono`} />}
+            </Field>
+          </>
+        )}
+        {error && (
+          <div className="sm:col-span-2">
+            <Notice tone="error">{error}</Notice>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center justify-end gap-2 sm:col-span-2">
+
+          <button type="button" onClick={onClose} className={btnSecondary}>
+            Cancel
+          </button>
+          <button type="submit" disabled={busy} className={btnPrimary}>
+            {busy && <Spinner />} Add
+          </button>
+        </div>
+      </form>
+    </Modal>
   )
 }

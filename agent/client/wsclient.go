@@ -51,6 +51,8 @@ type Runner struct {
 	lastSystemdAt       time.Time
 	lastCronAt          time.Time
 	lastUpdatesAt       time.Time
+	lastSecurityAt      time.Time
+	readySecurity       *protocol.HostSecurity // finished snapshot waiting for the next batch
 	cachedDockerStatus  string
 	cachedSystemdStatus string
 }
@@ -145,6 +147,7 @@ const (
 	systemdSampleInterval   = 60 * time.Second
 	cronSampleInterval      = 60 * time.Second
 	updatesSampleInterval   = 6 * time.Hour
+	securitySampleInterval  = 10 * time.Minute
 )
 
 func (r *Runner) Run(ctx context.Context) {
@@ -315,10 +318,17 @@ func (r *Runner) sampleMetricsPayload(ctx context.Context) protocol.MetricsBatch
 		// Claim the slot before sampling so a concurrent sample does not run the package manager twice.
 		r.lastUpdatesAt = now
 	}
+	needSecurity := r.lastSecurityAt.IsZero() || now.Sub(r.lastSecurityAt) >= securitySampleInterval
+	if needSecurity {
+		r.lastSecurityAt = now
+	}
+	security := r.readySecurity
+	r.readySecurity = nil
 	r.cacheMu.Unlock()
 
 	payload := protocol.MetricsBatchPayload{
-		Host: r.host.SampleHost(),
+		Host:     r.host.SampleHost(),
+		Security: security,
 	}
 
 	if needDocker {
@@ -351,6 +361,19 @@ func (r *Runner) sampleMetricsPayload(ctx context.Context) protocol.MetricsBatch
 	}
 	if needUpdates {
 		payload.Updates = collector.SampleOSUpdates(ctx)
+	}
+	if needSecurity {
+		// Reading a day of SSH logs can take seconds, so it runs beside the metrics loop.
+		go func() {
+			snap := collector.SampleHostSecurity(ctx)
+			r.cacheMu.Lock()
+			defer r.cacheMu.Unlock()
+			if ctx.Err() != nil {
+				r.lastSecurityAt = time.Time{} // cut short by a reconnect: sample again
+				return
+			}
+			r.readySecurity = snap
+		}()
 	}
 	return payload
 }

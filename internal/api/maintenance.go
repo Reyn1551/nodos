@@ -179,7 +179,8 @@ func (s *Server) runScheduledAudits(ctx context.Context, now time.Time) {
 			continue
 		}
 		regressions := newFailures(prev, rep)
-		if prev.Score-rep.Score >= 10 || len(regressions) > 0 {
+		sameChecks := prev.Version == rep.Version
+		if (sameChecks && prev.Score-rep.Score >= 10) || len(regressions) > 0 {
 			body := fmt.Sprintf("Health score %d → %d (grade %s).", prev.Score, rep.Score, rep.Grade)
 			for i, c := range regressions {
 				if i == 4 {
@@ -202,9 +203,14 @@ func newFailures(prev, cur ProjectAuditReport) []ProjectAuditCheck {
 	}
 	var out []ProjectAuditCheck
 	for _, c := range cur.Checks {
-		if c.Status == "fail" && was[c.ID] != "fail" {
-			out = append(out, c)
+		if c.Status != "fail" || c.Accepted || was[c.ID] == "fail" {
+			continue
 		}
+		// A check that is new in this version of Nodos says nothing about a change in the project.
+		if was[c.ID] == "" && prev.Version != cur.Version {
+			continue
+		}
+		out = append(out, c)
 	}
 	return out
 }
@@ -222,6 +228,8 @@ type InboxItem struct {
 	Page     string     `json:"page"` // UI page that fixes it
 	TargetID string     `json:"target_id,omitempty"`
 	Since    *time.Time `json:"since,omitempty"`
+	// Dismissible items can be hidden for a few days. Critical ones always stay visible.
+	Dismissible bool `json:"dismissible"`
 }
 
 type inboxSummary struct {
@@ -239,6 +247,7 @@ type inboxPayload struct {
 	Items   []InboxItem    `json:"items"`
 	Counts  map[string]int `json:"counts"`
 	Summary inboxSummary   `json:"summary"`
+	Hidden  []InboxItem    `json:"hidden"` // dismissed for now
 }
 
 func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
@@ -279,12 +288,38 @@ func (s *Server) buildInbox(ctx context.Context, now time.Time) inboxPayload {
 					Title: "Two-factor login is off for " + u.Email,
 					Fix:   "Open Account Security and enable 2FA with any authenticator app."})
 			}
+			if u.TOTPEnabled {
+				if left, err := s.store.CountRecoveryCodes(ctx, u.ID); err == nil && left <= 2 {
+					add(InboxItem{ID: "security:recovery:" + u.ID, Severity: "info", Category: "security", Page: "account",
+						Title: fmt.Sprintf("%s has %d recovery codes left", u.Email, left),
+						Fix:   "Create a new set in Account Security. Without them, a lost phone locks you out."})
+				}
+			}
 		}
 	}
 
+	dismissed, _ := s.store.ActiveDismissals(ctx)
+	containers, _ := s.store.ListContainers(ctx, "")
 	nodes, _ := s.store.ListNodes(ctx)
 	sum.NodesTotal = len(nodes)
 	for _, n := range nodes {
+		var open []string
+		for _, f := range monitor.NodeFindings(n, containers) {
+			if _, accepted := dismissed[monitor.FindingKey(n.ID, f.ID)]; !accepted && f.Severity != "info" {
+				open = append(open, f.Title)
+			}
+		}
+		if len(open) > 0 {
+			add(InboxItem{ID: "security:host:" + n.ID, Severity: "warning", Category: "security", Page: "security", TargetID: n.ID,
+				Title:  fmt.Sprintf("%d security finding(s) on %s", len(open), n.Name),
+				Detail: strings.Join(open, "; "),
+				Fix:    "Open Security: every finding comes with the command that fixes it."})
+		}
+		if n.Status == "online" && agentOutdated(n.AgentVersion) {
+			add(InboxItem{ID: "updates:agent:" + n.ID, Severity: "info", Category: "updates", Page: "vps", TargetID: n.ID,
+				Title: fmt.Sprintf("Agent on %s is version %s, the current one is %s", n.Name, n.AgentVersion, protocol.AgentVersion),
+				Fix:   "Run on the server: " + agentUpdateCommand() + " (for an agent in Docker, rebuild and recreate its container)."})
+		}
 		if n.Status == "online" {
 			sum.NodesOnline++
 		}
@@ -293,6 +328,16 @@ func (s *Server) buildInbox(ctx context.Context, now time.Time) inboxPayload {
 				Title: n.Name + " needs a reboot to finish installing updates",
 				Fix:   "Reboot it in a quiet hour (sudo reboot); containers with restart policies come back on their own."})
 		}
+	}
+
+	events, _ := s.store.ListSecurityEvents(ctx, now.Add(-72*time.Hour), 20)
+	for _, e := range events {
+		if e.Kind != "ssh_login_new_ip" && e.Kind != "port_opened" {
+			continue
+		}
+		t := e.CreatedAt
+		add(InboxItem{ID: "event:" + e.ID, Severity: "warning", Category: "security", Page: "security", TargetID: e.NodeID, Since: &t,
+			Title: e.Title, Detail: e.Detail, Fix: "Hide this item if you recognize it."})
 	}
 
 	incidents, _ := s.store.ListIncidents(ctx, "all")
@@ -361,7 +406,6 @@ func (s *Server) buildInbox(ctx context.Context, now time.Time) inboxPayload {
 
 	projects, _ := s.store.ListProjects(ctx)
 	sum.Projects = len(projects)
-	containers, _ := s.store.ListContainers(ctx, "")
 	unlinked := 0
 	for _, c := range containers {
 		if c.ProjectID == "" && strings.EqualFold(c.State, "running") {
@@ -371,19 +415,19 @@ func (s *Server) buildInbox(ctx context.Context, now time.Time) inboxPayload {
 	if unlinked > 0 && len(projects) > 0 {
 		add(InboxItem{ID: "setup:unlinked-containers", Severity: "info", Category: "setup", Page: "docker",
 			Title: fmt.Sprintf("%d running container(s) are not linked to a project", unlinked),
-			Fix:   "Open Projects and press Auto-Link Docker, so Nodos can alert you when they stop."})
+			Fix:   "Open a project, then press \"Match containers\" on its Resources tab, so Nodos can alert you when they stop."})
 	}
 	for _, p := range projects {
 		if strings.TrimSpace(p.AppURL) == "" {
 			add(InboxItem{ID: "setup:appurl:" + p.ID, Severity: "info", Category: "setup", Page: "projects", TargetID: p.ID,
 				Title: p.Name + " has no public URL",
-				Fix:   "Add the App URL in Project Settings: Nodos then checks uptime, TLS expiry and health after every deploy."})
+				Fix:   "Add the App URL in the project settings: Nodos then checks uptime, TLS expiry and health after every deploy."})
 		}
 		if p.LastAuditAt != nil && p.HealthScore < 70 {
 			t := *p.LastAuditAt
 			add(InboxItem{ID: "audit:" + p.ID, Severity: "warning", Category: "health", Page: "projects", TargetID: p.ID, Since: &t,
 				Title: fmt.Sprintf("%s health score is %d/100", p.Name, p.HealthScore),
-				Fix:   "Open Projects > Health & Audit; every failing check lists its fix."})
+				Fix:   "Open the project; every failing check lists its fix."})
 		}
 		if deps, err := s.store.ListDeployments(ctx, p.ID); err == nil && len(deps) > 0 {
 			d := deps[0]
@@ -410,10 +454,25 @@ func (s *Server) buildInbox(ctx context.Context, now time.Time) inboxPayload {
 		return ti != nil && tj == nil
 	})
 	counts := map[string]int{"critical": 0, "warning": 0, "info": 0}
+	visible, hidden := make([]InboxItem, 0, len(items)), []InboxItem{}
 	for _, it := range items {
+		it.Dismissible = it.Severity != "critical"
+		if _, ok := dismissed[inboxKeyPrefix+it.ID]; ok && it.Dismissible {
+			hidden = append(hidden, it)
+			continue
+		}
 		counts[it.Severity]++
+		visible = append(visible, it)
 	}
-	return inboxPayload{Items: items, Counts: counts, Summary: sum}
+	return inboxPayload{Items: visible, Counts: counts, Summary: sum, Hidden: hidden}
+}
+
+func agentUpdateCommand() string {
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("NODOS_PUBLIC_URL")), "/")
+	if base == "" {
+		base = "<your Nodos URL>"
+	}
+	return "curl -sSL " + base + "/install.sh | sudo sh -s -- --update"
 }
 
 // ---------- Daily digest ----------
@@ -435,6 +494,9 @@ func (s *Server) composeDigest(ctx context.Context, now time.Time) monitor.Messa
 	fmt.Fprintf(&b, "Servers online: %d/%d · Projects: %d · Open incidents: %d\n", sm.NodesOnline, sm.NodesTotal, sm.Projects, sm.OpenIncidents)
 	if sm.DatabasesTotal > 0 {
 		fmt.Fprintf(&b, "Backups last 24h: %d ok, %d failed · Databases backed up in 36h: %d/%d\n", sm.BackupsOK24h, sm.BackupsFailed24h, sm.DatabasesBackedUp, sm.DatabasesTotal)
+	}
+	if ev, err := s.store.ListSecurityEvents(ctx, now.Add(-24*time.Hour), 200); err == nil && len(ev) > 0 {
+		fmt.Fprintf(&b, "Security events last 24h: %d\n", len(ev))
 	}
 	shown := 0
 	for _, it := range inbox.Items {

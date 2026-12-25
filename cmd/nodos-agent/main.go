@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -10,9 +11,8 @@ import (
 	"syscall"
 
 	"github.com/reynboo/nodos/agent/client"
+	"github.com/reynboo/nodos/internal/protocol"
 )
-
-const agentVersion = "1.1.0"
 
 func main() {
 	serverURL := flag.String("server", "http://127.0.0.1:8080", "Control plane base URL")
@@ -20,7 +20,12 @@ func main() {
 	nodeName := flag.String("node-name", "", "Custom node display name")
 	configPath := flag.String("config", "./data/agent.json", "Path to persistent agent credentials JSON")
 	enrollOnly := flag.Bool("enroll-only", false, "Enroll, save config, and exit")
+	showVersion := flag.Bool("version", false, "Print the agent version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(protocol.AgentVersion)
+		return
+	}
 
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(12 << 20)
@@ -55,6 +60,6 @@ func main() {
 		return
 	}
 
-	runner := client.NewRunner(cfg, *configPath, agentVersion, log)
+	runner := client.NewRunner(cfg, *configPath, protocol.AgentVersion, log)
 	runner.Run(ctx)
 }

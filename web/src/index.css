@@ -8,15 +8,20 @@
   --color-surface-outer: #f7f7f7;
   --color-surface-subtle: #f9f9f9;
   --color-surface-tile: #f2f2f2;
+  --color-graph-line: #ececec;
 
+  /* Always dark, in both themes: text on amber and similar bright fills. */
   --color-dark-base: #0d0d0d;
-  --color-dark-elevated: #1a1a1a;
-  --color-dark-chip: #323232;
 
+  /* Fills. Text in the same hue uses accent, ok, warn-ink and danger, which change with the theme. */
   --color-vermilion: #d93814;
   --color-amber: #ffd027;
   --color-emerald: #138a4e;
   --color-violet: #8a5cff;
+  --color-brand: #fe4a23;
+
+  --color-accent: #c83210;
+  --color-ok: #17703f;
 
   --color-ink-primary: #0f0f0f;
   --color-ink-display-muted: #525252;
@@ -32,6 +37,15 @@
   --color-warn-line: #f5d565;
   --color-ok-soft: #ecf8f1;
 
+  --color-term-bar: #161b22;
+  --color-term-bg: #0f1117;
+  --color-term-line: #30363d;
+  --color-term-ink: #e6edf3;
+  --color-term-soft: #c9d1d9;
+  --color-term-muted: #8b949e;
+  --color-term-ok: #3fb950;
+  --color-term-accent: #ff7b72;
+
   --radius-shell: 36px;
   --radius-bento: 24px;
   --radius-squircle: 14px;
@@ -41,10 +55,46 @@
   --shadow-glow-vermilion: 0 14px 36px -8px rgba(217, 56, 20, 0.3);
 }
 
+:root {
+  color-scheme: light;
+}
+
+/* data-theme is set by public/theme.js before the first paint, and by lib/theme.ts afterwards. */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --color-canvas: #151515;
+  --color-surface-outer: #1d1d1d;
+  --color-surface-subtle: #1a1a1a;
+  --color-surface-tile: #292929;
+  --color-graph-line: #262626;
+
+  --color-accent: #ff8a6b;
+  --color-ok: #6fd6a0;
+  --color-violet: #a685ff;
+
+  --color-ink-primary: #f3f3f3;
+  --color-ink-display-muted: #ababab;
+  --color-ink-secondary: #cfcfcf;
+  --color-ink-micro: #b4b4b4;
+  --color-hairline: #3d3d3d;
+
+  --color-danger: #ffa79c;
+  --color-danger-soft: #35150f;
+  --color-danger-line: #7c2f22;
+  --color-warn-ink: #f4cf6b;
+  --color-warn-soft: #2f270d;
+  --color-warn-line: #6d5819;
+  --color-ok-soft: #13291d;
+
+  --shadow-card-float: 0 12px 32px -12px rgba(0, 0, 0, 0.6);
+}
+
 @layer base {
+  /* clip, unlike hidden, does not turn body into a scroll container, which would break the sticky header. */
   html,
   body {
-    overflow-x: hidden;
+    overflow-x: clip;
   }
 
   body {
@@ -58,6 +108,7 @@
   /* Touch targets: every control is at least 44 x 44 px, whatever its utility classes say. */
   button,
   select,
+  summary,
   [role='button'],
   input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='range']) {
     min-height: 44px;
@@ -68,27 +119,113 @@
     min-width: 44px;
   }
 
+  button:not(:disabled),
+  summary,
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+
+  summary:hover {
+    color: var(--color-accent);
+  }
+
+  /* Keyboard focus is visible on every control, including ones that set no style of their own. */
+  :where(button, a, summary, select, input, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-vermilion);
+    outline-offset: 2px;
+  }
+
+  /* Commands must read exactly as typed: no ligature may join -- or |- into one shape. */
+  .font-mono,
+  code,
+  pre {
+    font-variant-ligatures: none;
+  }
+
+  /* On/off switch: the input itself is the 44 x 44 px target, the track is drawn inside it. */
+  .switch {
+    appearance: none;
+    position: relative;
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    margin: 0;
+    border-radius: 12px;
+    cursor: pointer;
+  }
+
+  .switch::before {
+    content: '';
+    position: absolute;
+    inset: 10px 0;
+    border-radius: 999px;
+    background: var(--color-ink-micro);
+    transition: background-color 0.15s;
+  }
+
+  .switch::after {
+    content: '';
+    position: absolute;
+    top: 13px;
+    left: 3px;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--color-canvas);
+    transition: transform 0.15s;
+  }
+
+  .switch:checked::before {
+    background: var(--color-vermilion);
+  }
+
+  .switch:checked::after {
+    transform: translateX(20px);
+  }
+
+  .switch:hover:not(:disabled)::before {
+    box-shadow: 0 0 0 3px var(--color-surface-tile);
+  }
+
+  .switch:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  @media (forced-colors: active) {
+    .switch {
+      appearance: auto;
+    }
+
+    .switch::before,
+    .switch::after {
+      content: none;
+    }
+  }
+
   input::placeholder,
   textarea::placeholder {
-    color: #525252;
+    color: var(--color-ink-micro);
     opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }
 
-.no-scrollbar {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
-}
-
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
-}
-
 .bg-graph-paper {
-  background-color: #f7f7f7;
+  background-color: var(--color-surface-outer);
   background-image:
-    linear-gradient(to right, rgba(230, 230, 230, 0.75) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(230, 230, 230, 0.75) 1px, transparent 1px);
+    linear-gradient(to right, var(--color-graph-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--color-graph-line) 1px, transparent 1px);
   background-size: 32px 32px;
 }
 

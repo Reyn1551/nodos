@@ -5,6 +5,10 @@ import (
 	"time"
 )
 
+// AgentVersion is the nodos-agent version this source tree builds. The control plane compares it
+// with what each server reports to point out agents that need an update.
+const AgentVersion = "1.2.0"
+
 const (
 	MsgHeartbeat    = "heartbeat"
 	MsgMetricsBatch = "metrics_batch"
@@ -80,6 +84,17 @@ type ContainerInfo struct {
 	NetTxBps  float64           `json:"net_tx_bps"`
 	Restarts  int               `json:"restarts"`
 	Labels    map[string]string `json:"labels,omitempty"`
+	// Security is nil when the agent could not inspect the container (older agents never send it).
+	Security *ContainerSecurity `json:"security,omitempty"`
+}
+
+// ContainerSecurity holds the runtime settings of a container that decide how far an attacker gets.
+type ContainerSecurity struct {
+	Privileged  bool     `json:"privileged"`
+	DockerSock  bool     `json:"docker_sock"` // the Docker socket is mounted inside
+	OOMKilled   bool     `json:"oom_killed"`
+	CapAdd      []string `json:"cap_add,omitempty"`
+	PublicPorts []int    `json:"public_ports,omitempty"` // host ports published on a non-loopback address
 }
 
 // SystemdUnit represents a Linux systemd service status.
@@ -118,6 +133,49 @@ type UpdateStatus struct {
 	Error           string    `json:"error,omitempty"`
 }
 
+// ListeningPort is a socket that accepts connections on the host.
+type ListeningPort struct {
+	Proto   string `json:"proto"` // tcp | udp
+	Port    int    `json:"port"`
+	Address string `json:"address"`
+	Process string `json:"process,omitempty"`
+	Public  bool   `json:"public"` // bound to an address other machines can reach
+}
+
+// SSHSource aggregates SSH logins from one address.
+type SSHSource struct {
+	IP     string    `json:"ip"`
+	User   string    `json:"user,omitempty"`
+	Count  int       `json:"count"`
+	LastAt time.Time `json:"last_at"`
+}
+
+// HostSecurity is a snapshot of how well a host is protected. Every string setting is "unknown"
+// when the agent cannot read it, so missing access is never reported as a problem or as safe.
+type HostSecurity struct {
+	CheckedAt time.Time `json:"checked_at"`
+
+	SSHPort         int    `json:"ssh_port,omitempty"`
+	SSHRootLogin    string `json:"ssh_root_login"`    // yes | no | prohibit-password | unknown
+	SSHPasswordAuth string `json:"ssh_password_auth"` // yes | no | unknown
+
+	Firewall       string `json:"firewall"` // active | inactive | unknown
+	FirewallDetail string `json:"firewall_detail,omitempty"`
+	Fail2ban       string `json:"fail2ban"`     // active | inactive | unknown
+	AutoUpdates    string `json:"auto_updates"` // active | inactive | unknown
+
+	ListeningPorts []ListeningPort `json:"listening_ports"`
+
+	SSHLogRead     bool        `json:"ssh_log_read"` // false when the login counts below are unavailable
+	FailedLogins   int         `json:"failed_logins_24h"`
+	FailedSources  []SSHSource `json:"failed_sources,omitempty"`
+	AcceptedLogins []SSHSource `json:"accepted_logins,omitempty"`
+
+	ExtraRootUsers     []string `json:"extra_root_users,omitempty"`     // uid 0 accounts other than root
+	EmptyPasswordUsers []string `json:"empty_password_users,omitempty"` // accounts with no password set
+	Notes              []string `json:"notes,omitempty"`                // what could not be checked, and why
+}
+
 // MetricsBatchPayload carries host, container, systemd, and cron snapshots.
 type MetricsBatchPayload struct {
 	Host       HostMetrics     `json:"host"`
@@ -126,6 +184,7 @@ type MetricsBatchPayload struct {
 	Systemd    []SystemdUnit   `json:"systemd"`
 	CronJobs   []CronJob       `json:"cron_jobs"`
 	Updates    *UpdateStatus   `json:"updates,omitempty"`
+	Security   *HostSecurity   `json:"security,omitempty"`
 }
 
 // CommandRequest is dispatched from the control plane to an agent over WebSocket.

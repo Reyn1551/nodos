@@ -346,10 +346,11 @@ CREATE INDEX IF NOT EXISTS idx_deployments_project_created ON deployments(projec
 CREATE INDEX IF NOT EXISTS idx_db_backups_db_created ON db_backups(database_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_error_groups_project_seen ON error_groups(project_id, last_seen_at DESC);
 `
-	if _, err := s.db.Exec(ddl); err != nil {
+	if _, err := s.db.Exec(ddl + sessionDDL + securityDDL + uptimeDDL); err != nil {
 		return err
 	}
 	if err := s.ensureColumns("users", []columnMigration{
+		{"totp_last_step", `ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0`},
 		{"totp_secret_enc", `ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`},
 		{"totp_enabled", `ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`},
 	}); err != nil {
@@ -366,6 +367,23 @@ CREATE INDEX IF NOT EXISTS idx_error_groups_project_seen ON error_groups(project
 	}
 	if err := s.ensureColumns("vps_nodes", []columnMigration{
 		{"updates_json", `ALTER TABLE vps_nodes ADD COLUMN updates_json TEXT NOT NULL DEFAULT ''`},
+		{"security_json", `ALTER TABLE vps_nodes ADD COLUMN security_json TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	if err := s.ensureColumns("containers", []columnMigration{
+		{"security_json", `ALTER TABLE containers ADD COLUMN security_json TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	if err := s.ensureColumns("api_endpoints", []columnMigration{
+		{"last_error", `ALTER TABLE api_endpoints ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`},
+		{"paused", `ALTER TABLE api_endpoints ADD COLUMN paused INTEGER NOT NULL DEFAULT 0`},
+	}); err != nil {
+		return err
+	}
+	if err := s.ensureColumns("error_groups", []columnMigration{
+		{"resolved_at", `ALTER TABLE error_groups ADD COLUMN resolved_at DATETIME`},
 	}); err != nil {
 		return err
 	}
@@ -417,14 +435,32 @@ func (s *Store) ensureColumns(table string, migrations []columnMigration) error 
 	return nil
 }
 
-// PruneExpiredMetrics deletes aged time-series rows outside the hot ingestion path.
-func (s *Store) PruneExpiredMetrics(ctx context.Context) error {
+// PruneExpiredMetrics deletes aged rows outside the hot ingestion path. auditDays is how long the
+// audit log is kept; 0 keeps it forever.
+func (s *Store) PruneExpiredMetrics(ctx context.Context, auditDays int) error {
 	now := time.Now().UTC()
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM node_metrics WHERE time < ?`, now.Add(-7*24*time.Hour)); err != nil {
-		return err
+	aged := now.Add(-uptimeRetention).Unix()
+	for _, d := range []struct {
+		query string
+		arg   any
+	}{
+		{`DELETE FROM node_metrics WHERE time < ?`, now.Add(-7 * 24 * time.Hour)},
+		{`DELETE FROM api_metrics WHERE time < ?`, now.Add(-14 * 24 * time.Hour)},
+		{`DELETE FROM endpoint_hourly WHERE hour < ?`, aged},
+		{`DELETE FROM endpoint_outages WHERE ended_at > 0 AND ended_at < ?`, aged},
+		{`DELETE FROM project_audit_history WHERE created_at < ?`, aged},
+		{`DELETE FROM security_events WHERE created_at < ?`, aged},
+		{`DELETE FROM sessions WHERE expires_at < ?`, now.Unix()},
+		{`DELETE FROM dismissals WHERE until > 0 AND until < ?`, now.Unix()},
+	} {
+		if _, err := s.db.ExecContext(ctx, d.query, d.arg); err != nil {
+			return err
+		}
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM api_metrics WHERE time < ?`, now.Add(-14*24*time.Hour)); err != nil {
-		return err
+	if auditDays > 0 {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM audit_logs WHERE created_at < ?`, now.AddDate(0, 0, -auditDays)); err != nil {
+			return err
+		}
 	}
 	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	_, _ = s.db.ExecContext(ctx, `PRAGMA optimize`)
@@ -461,11 +497,7 @@ func (s *Store) seedDefaults() error {
 		if err != nil {
 			return err
 		}
-		_, err = s.db.Exec(
-			`INSERT INTO users (id, email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-			uuid.NewString(), strings.ToLower(email), "Nodos Owner", hash, "owner", time.Now().UTC(),
-		)
-		if err != nil {
+		if err := s.CreateUser(context.Background(), User{Email: email, Name: "Nodos Owner", PasswordHash: hash, Role: "owner"}); err != nil {
 			return err
 		}
 		if generated {

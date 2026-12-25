@@ -27,6 +27,9 @@ type Hub struct {
 	agents  map[string]*agentConn
 	pending map[string]chan protocol.CommandResponse
 	live    map[*liveSub]struct{}
+
+	// OnHostSecurity receives security snapshots from agents. Set it before serving requests.
+	OnHostSecurity func(ctx context.Context, nodeID string, snapshot protocol.HostSecurity)
 }
 
 type agentConn struct {
@@ -169,6 +172,9 @@ func (h *Hub) handleAgentMessage(ctx context.Context, nodeID string, env protoco
 		if json.Unmarshal(env.Payload, &batch) == nil {
 			if err := h.store.SaveMetricsBatch(ctx, nodeID, batch); err != nil {
 				h.log.Error("save metrics batch", "err", err, "node_id", nodeID)
+			}
+			if batch.Security != nil && h.OnHostSecurity != nil {
+				h.OnHostSecurity(ctx, nodeID, *batch.Security)
 			}
 			_ = h.store.EvaluateCompliance(ctx)
 			h.BroadcastLive("node_metrics", map[string]any{

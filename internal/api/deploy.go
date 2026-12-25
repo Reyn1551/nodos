@@ -115,7 +115,7 @@ func (s *Server) handleDeployProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(p.NodeIDs) == 0 || strings.TrimSpace(p.ComposePath) == "" {
-		writeError(w, http.StatusConflict, "deploy target is not configured: set the VPS node and the docker-compose.yml path in Project Settings. Nothing was deployed.")
+		writeError(w, http.StatusConflict, "deploy target is not configured: set the VPS node and the docker-compose.yml path in the project settings. Nothing was deployed.")
 		return
 	}
 	composePath, err := validateRemoteComposePath(p.ComposePath)
@@ -344,7 +344,7 @@ func (s *Server) waitHealthy(ctx context.Context, appURL string, logb *strings.B
 	appURL = strings.TrimSpace(appURL)
 	timeout := time.Duration(clampInt(s.store.SettingInt(ctx, setHealthTimeoutSec, defHealthTimeoutSec), 0, 600)) * time.Second
 	if appURL == "" || timeout == 0 {
-		logb.WriteString("\n[nodos] post-deploy health check skipped (no app URL set in Project Settings)\n")
+		logb.WriteString("\n[nodos] post-deploy health check skipped (no app URL set in the project settings)\n")
 		return true, "no health check"
 	}
 	allowPrivate := security.AllowPrivateTargets()

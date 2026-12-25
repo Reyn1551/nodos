@@ -15,6 +15,8 @@ services:
       # Leave empty to get a random password written to /data/initial-admin-password.txt
       NODOS_ADMIN_PASSWORD: "${NODOS_ADMIN_PASSWORD:-}"
       NODOS_ALLOWED_ORIGINS: "${NODOS_ALLOWED_ORIGINS:-}"
+      # A proxy on the host (Caddy, Nginx, cloudflared) reaches this container from the Docker bridge
+      NODOS_TRUSTED_PROXIES: "${NODOS_TRUSTED_PROXIES:-172.16.0.0/12}"
       NODOS_ALLOW_PRIVATE_TARGETS: "${NODOS_ALLOW_PRIVATE_TARGETS:-false}"
       NODOS_PUBLIC_URL: "${NODOS_PUBLIC_URL:-}"
       NODOS_COMPOSE_ROOTS: "${NODOS_COMPOSE_ROOTS:-}"
@@ -61,7 +63,9 @@ services:
       NODOS_COMPOSE_ROOTS: "${NODOS_COMPOSE_ROOTS:-/srv,/opt,/home,/var/apps}"
       NODOS_HOST_PROC: "/host/proc"
       NODOS_HOST_CGROUP: "/host/cgroup"
-      NODOS_HOST_OS_RELEASE: "/host/etc/os-release"
+      NODOS_HOST_OS_RELEASE: "/host/os-release"
+      # Lets the agent read SSH settings, accounts and login history of the host (read-only)
+      NODOS_HOST_ROOT: "/host"
       NODOS_BACKUP_DIR: "/var/backups/nodos"
       NODOS_BACKUP_RCLONE_REMOTE: "${NODOS_BACKUP_RCLONE_REMOTE:-}"
       TZ: "${TZ:-UTC}"
@@ -73,7 +77,9 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - /proc:/host/proc:ro
       - /sys/fs/cgroup:/host/cgroup:ro
-      - /etc/os-release:/host/etc/os-release:ro
+      - /etc/os-release:/host/os-release:ro
+      - /etc:/host/etc:ro
+      - /var/log:/host/var/log:ro
       - nodos_agent_data:/var/lib/nodos
       - nodos_backups:/var/backups/nodos
     security_opt:

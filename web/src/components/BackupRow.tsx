@@ -29,7 +29,7 @@ export function BackupProgress({ elapsedSec, dbName }: { elapsedSec: number; dbN
         <span className="font-medium text-ink-primary">
           {stage} <span className="font-mono text-ink-secondary">({dbName})</span>
         </span>
-        <span className="shrink-0 font-mono font-semibold text-vermilion">{elapsedSec}s</span>
+        <span className="shrink-0 font-mono font-semibold text-accent">{elapsedSec}s</span>
       </div>
       <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface-tile">
         <div
@@ -51,7 +51,7 @@ export function BackupRow({ backup: b, onRestore }: { backup: DBBackup; onRestor
           <StatusBadge status={b.status} />
           {b.status === 'completed' &&
             (b.verified ? (
-              <span className="inline-flex items-center gap-1 text-emerald" title={b.verify_detail}>
+              <span className="inline-flex items-center gap-1 text-ok" title={b.verify_detail}>
                 <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" /> verified
               </span>
             ) : (
@@ -75,7 +75,7 @@ export function BackupRow({ backup: b, onRestore }: { backup: DBBackup; onRestor
         <button
           type="button"
           onClick={onRestore}
-          className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[10px] border border-vermilion/30 bg-vermilion/10 px-3 font-semibold text-vermilion transition hover:bg-vermilion hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
+          className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[10px] border border-vermilion/30 bg-vermilion/10 px-3 font-semibold text-accent transition hover:bg-vermilion hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vermilion"
         >
           <RotateCcw className="h-4 w-4" aria-hidden="true" /> Restore
         </button>

@@ -304,7 +304,7 @@ func (s *Store) CreateAPIEndpoint(ctx context.Context, ep APIEndpoint) (*APIEndp
 
 func (s *Store) ListAPIEndpoints(ctx context.Context) ([]APIEndpoint, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, project_id, name, url, method, interval_sec, expected_status, status, last_status_code, last_latency_ms, ssl_expires_at, last_checked_at, created_at
+		`SELECT id, project_id, name, url, method, interval_sec, expected_status, status, last_status_code, last_latency_ms, ssl_expires_at, last_checked_at, last_error, paused, created_at
 		 FROM api_endpoints ORDER BY created_at DESC`,
 	)
 	if err != nil {
@@ -315,7 +315,7 @@ func (s *Store) ListAPIEndpoints(ctx context.Context) ([]APIEndpoint, error) {
 	for rows.Next() {
 		var ep APIEndpoint
 		var sslExp, lastChk sql.NullTime
-		if err := rows.Scan(&ep.ID, &ep.ProjectID, &ep.Name, &ep.URL, &ep.Method, &ep.IntervalSec, &ep.ExpectedStatus, &ep.Status, &ep.LastStatusCode, &ep.LastLatencyMs, &sslExp, &lastChk, &ep.CreatedAt); err != nil {
+		if err := rows.Scan(&ep.ID, &ep.ProjectID, &ep.Name, &ep.URL, &ep.Method, &ep.IntervalSec, &ep.ExpectedStatus, &ep.Status, &ep.LastStatusCode, &ep.LastLatencyMs, &sslExp, &lastChk, &ep.LastError, &ep.Paused, &ep.CreatedAt); err != nil {
 			return nil, err
 		}
 		if sslExp.Valid {
@@ -333,14 +333,6 @@ func (s *Store) ListAPIEndpoints(ctx context.Context) ([]APIEndpoint, error) {
 
 func (s *Store) DeleteAPIEndpoint(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM api_endpoints WHERE id = ?`, id)
-	return err
-}
-
-func (s *Store) UpdateAPIEndpointCheck(ctx context.Context, id, status string, code int, latencyMs float64, sslExp *time.Time) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE api_endpoints SET status = ?, last_status_code = ?, last_latency_ms = ?, ssl_expires_at = ?, last_checked_at = ? WHERE id = ?`,
-		status, code, latencyMs, sslExp, time.Now().UTC(), id,
-	)
 	return err
 }
 
@@ -381,7 +373,8 @@ func (s *Store) RecordTelemetryIngest(ctx context.Context, projectID string, p p
 			   message = excluded.message,
 			   stacktrace = excluded.stacktrace,
 			   commit_sha = excluded.commit_sha,
-			   last_seen_at = excluded.last_seen_at`,
+			   last_seen_at = excluded.last_seen_at,
+			   resolved_at = NULL`,
 			uuid.NewString(), projectID, p.Environment, e.Fingerprint, e.Message, e.Route, e.Method, maxInt64(1, e.Count), e.Stacktrace, p.CommitSHA, now,
 		)
 		if err != nil {
@@ -426,13 +419,13 @@ func (s *Store) ListAPIMetrics(ctx context.Context, projectID string) ([]APIMetr
 }
 
 func (s *Store) ListErrorGroups(ctx context.Context, projectID string) ([]ErrorGroup, error) {
-	q := `SELECT id, project_id, environment, fingerprint, message, route, method, count, stacktrace, commit_sha, last_seen_at FROM error_groups`
+	q := `SELECT id, project_id, environment, fingerprint, message, route, method, count, stacktrace, commit_sha, last_seen_at, resolved_at FROM error_groups`
 	var rows *sql.Rows
 	var err error
 	if projectID != "" {
-		rows, err = s.db.QueryContext(ctx, q+` WHERE project_id = ? ORDER BY last_seen_at DESC LIMIT 50`, projectID)
+		rows, err = s.db.QueryContext(ctx, q+` WHERE project_id = ? ORDER BY resolved_at IS NOT NULL, last_seen_at DESC LIMIT 50`, projectID)
 	} else {
-		rows, err = s.db.QueryContext(ctx, q+` ORDER BY last_seen_at DESC LIMIT 50`)
+		rows, err = s.db.QueryContext(ctx, q+` ORDER BY resolved_at IS NOT NULL, last_seen_at DESC LIMIT 50`)
 	}
 	if err != nil {
 		return nil, err
@@ -441,12 +434,28 @@ func (s *Store) ListErrorGroups(ctx context.Context, projectID string) ([]ErrorG
 	out := make([]ErrorGroup, 0)
 	for rows.Next() {
 		var g ErrorGroup
-		if err := rows.Scan(&g.ID, &g.ProjectID, &g.Environment, &g.Fingerprint, &g.Message, &g.Route, &g.Method, &g.Count, &g.Stacktrace, &g.CommitSHA, &g.LastSeenAt); err != nil {
+		var resolved sql.NullTime
+		if err := rows.Scan(&g.ID, &g.ProjectID, &g.Environment, &g.Fingerprint, &g.Message, &g.Route, &g.Method, &g.Count, &g.Stacktrace, &g.CommitSHA, &g.LastSeenAt, &resolved); err != nil {
 			return nil, err
+		}
+		if resolved.Valid {
+			g.ResolvedAt = &resolved.Time
 		}
 		out = append(out, g)
 	}
 	return out, rows.Err()
+}
+
+// ResolveErrorGroup marks an error as fixed. The next occurrence reopens it.
+func (s *Store) ResolveErrorGroup(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE error_groups SET resolved_at = ? WHERE id = ?`, time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *Store) ListAlertRules(ctx context.Context) ([]AlertRule, error) {

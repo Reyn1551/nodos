@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/reynboo/nodos/internal/posture"
 	"github.com/reynboo/nodos/internal/store"
 )
 
@@ -32,6 +33,9 @@ var MetricTypes = map[string]string{
 	"backup_stale":        "hours since the last successful backup of a scheduled database",
 	"backup_failed":       "the latest backup attempt of a database failed (threshold unused)",
 	"os_updates":          "number of pending OS security updates",
+	"host_security":       "number of critical security findings on a server",
+	"ssh_failed_logins":   "failed SSH logins on a server in the last 24 hours",
+	"endpoint_latency_ms": "response time of a monitored URL in milliseconds",
 }
 
 type alertEvalState struct {
@@ -155,8 +159,12 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) {
 			needs[r.MetricType] = true
 		}
 	}
-	if needs["container_unhealthy"] {
+	if needs["container_unhealthy"] || needs["host_security"] {
 		containers, _ = st.ListContainers(ctx, "")
+	}
+	var dismissed map[string]store.Dismissal
+	if needs["host_security"] {
+		dismissed, _ = st.ActiveDismissals(ctx)
 	}
 	if needs["backup_stale"] || needs["backup_failed"] {
 		databases, _ = st.ListDatabases(ctx)
@@ -226,7 +234,8 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) {
 
 		case "endpoint_down":
 			for _, ep := range endpoints {
-				if !ruleTargets(rule, ep.ID) {
+				// A paused check is left unseen, which closes its incident quietly.
+				if !ruleTargets(rule, ep.ID) || ep.Paused {
 					continue
 				}
 				e.markSeen(rule, ep.ID)
@@ -246,7 +255,71 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) {
 				e.check(ctx, rule, ep.ID, ep.Status == "down", ep.Status == "healthy" || ep.Status == "degraded", func() store.Incident {
 					return store.Incident{TargetType: "api_endpoint", TargetID: ep.ID, TargetName: ep.Name, Severity: "critical",
 						Title:   fmt.Sprintf("API endpoint down: %s", ep.Name),
-						Details: fmt.Sprintf("URL %s returned HTTP %d.", ep.URL, ep.LastStatusCode)}
+						Details: fmt.Sprintf("%s: %s.", ep.URL, endpointReason(ep))}
+				})
+			}
+
+		case "endpoint_latency_ms":
+			for _, ep := range endpoints {
+				if !ruleTargets(rule, ep.ID) || ep.Paused {
+					continue
+				}
+				e.markSeen(rule, ep.ID)
+				if ep.Status == "down" || ep.LastCheckedAt == nil {
+					continue
+				}
+				ep := ep
+				e.check(ctx, rule, ep.ID, ep.LastLatencyMs >= rule.Threshold, ep.LastLatencyMs < rule.Threshold, func() store.Incident {
+					return store.Incident{TargetType: "api_endpoint", TargetID: ep.ID, TargetName: ep.Name, Severity: "warning",
+						Title:   fmt.Sprintf("%s is slow (%.0f ms)", ep.Name, ep.LastLatencyMs),
+						Details: fmt.Sprintf("%s answered in %.0f ms (threshold %.0f ms). Look for slow queries or a busy server.", ep.URL, ep.LastLatencyMs, rule.Threshold)}
+				})
+			}
+
+		case "host_security":
+			for _, n := range nodes {
+				if !ruleTargets(rule, n.ID) {
+					continue
+				}
+				e.markSeen(rule, n.ID)
+				if n.Security == nil {
+					continue
+				}
+				var critical []posture.Finding
+				for _, f := range NodeFindings(n, containers) {
+					if _, accepted := dismissed[FindingKey(n.ID, f.ID)]; f.Severity == "critical" && !accepted {
+						critical = append(critical, f)
+					}
+				}
+				n := n
+				count := float64(len(critical))
+				threshold := math.Max(rule.Threshold, 1)
+				e.check(ctx, rule, n.ID, count >= threshold, count < threshold, func() store.Incident {
+					var titles []string
+					for _, f := range critical {
+						titles = append(titles, f.Title)
+					}
+					return store.Incident{TargetType: "vps_node", TargetID: n.ID, TargetName: n.Name, Severity: "critical",
+						Title:   fmt.Sprintf("%d critical security finding(s) on %s", len(critical), n.Name),
+						Details: strings.Join(titles, "; ") + ". Open Security for the fix, or accept the risk there."}
+				})
+			}
+
+		case "ssh_failed_logins":
+			for _, n := range nodes {
+				if !ruleTargets(rule, n.ID) {
+					continue
+				}
+				e.markSeen(rule, n.ID)
+				if n.Security == nil || !n.Security.SSHLogRead {
+					continue
+				}
+				count := float64(n.Security.FailedLogins)
+				n := n
+				e.check(ctx, rule, n.ID, count >= rule.Threshold, count < rule.Threshold, func() store.Incident {
+					return store.Incident{TargetType: "vps_node", TargetID: n.ID, TargetName: n.Name, Severity: "warning",
+						Title:   fmt.Sprintf("%d failed SSH logins on %s in 24 hours", n.Security.FailedLogins, n.Name),
+						Details: "Turn off SSH password login and run fail2ban. Open Security to see where the attempts come from."}
 				})
 			}
 
@@ -315,7 +388,7 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) {
 					e.check(ctx, rule, tid, failed, !failed, func() store.Incident {
 						return store.Incident{TargetType: "systemd_unit", TargetID: tid, TargetName: u.Name, Severity: "critical",
 							Title:   fmt.Sprintf("Service %s failed on %s", u.Name, n.Name),
-							Details: fmt.Sprintf("systemd reports %s/%s. Run `journalctl -u %s -n 50` or open VPS Fleet > Services > Logs.", u.ActiveState, u.SubState, u.Name)}
+							Details: fmt.Sprintf("systemd reports %s/%s. Run `journalctl -u %s -n 50` or open VPS > Services and cron.", u.ActiveState, u.SubState, u.Name)}
 					})
 				}
 			}
@@ -547,7 +620,7 @@ func nodeMetric(metric string, n store.VPSNode) (val float64, label, severity, h
 	m := n.LatestMetrics
 	switch metric {
 	case "cpu_pct":
-		return m.CPUPct, "CPU", "warning", "Open VPS Fleet > Processes to see what is using it."
+		return m.CPUPct, "CPU", "warning", "Open VPS > Processes to see what is using it."
 	case "mem_pct":
 		if m.MemTotalBytes == 0 {
 			return math.NaN(), "", "", ""
@@ -558,6 +631,37 @@ func nodeMetric(metric string, n store.VPSNode) (val float64, label, severity, h
 	}
 }
 
+func endpointReason(ep store.APIEndpoint) string {
+	switch {
+	case ep.LastError != "":
+		return ep.LastError
+	case ep.LastStatusCode > 0:
+		return fmt.Sprintf("returned HTTP %d", ep.LastStatusCode)
+	}
+	return "no answer"
+}
+
+// FindingKey is the dismissal key of a security finding on a node.
+func FindingKey(nodeID, findingID string) string { return "finding:" + nodeID + ":" + findingID }
+
+// NodeFindings returns every security finding of a node and the containers on it, worst first.
+func NodeFindings(n store.VPSNode, containers []store.ContainerRecord) []posture.Finding {
+	published := map[int]bool{} // reported per container, so the host check skips them
+	var out []posture.Finding
+	for _, c := range containers {
+		if c.NodeID != n.ID || c.Security == nil {
+			continue
+		}
+		for _, p := range c.Security.PublicPorts {
+			published[p] = true
+		}
+		out = append(out, posture.Container(c.Name, c.Security)...)
+	}
+	out = append(posture.Host(n.Security, published), out...)
+	sort.SliceStable(out, func(i, j int) bool { return posture.Rank(out[i].Severity) > posture.Rank(out[j].Severity) })
+	return out
+}
+
 func containerProblem(c store.ContainerRecord) (bool, string) {
 	state := strings.ToLower(c.State)
 	status := strings.ToLower(c.Status)
@@ -566,6 +670,8 @@ func containerProblem(c store.ContainerRecord) (bool, string) {
 		return true, "restarting in a loop"
 	case strings.Contains(status, "(unhealthy)"):
 		return true, "unhealthy"
+	case state != "running" && c.Security != nil && c.Security.OOMKilled:
+		return true, "stopped because it ran out of memory"
 	case state != "running":
 		return true, "stopped (" + c.State + ")"
 	}

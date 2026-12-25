@@ -275,7 +275,7 @@ func (s *Server) autoLinkProjectDocker(ctx context.Context, p *store.Project) (*
 
 	if newlyLinkedNames > 0 || nodesAdded || needsReconcile {
 		if _, err := s.store.UpdateProjectSettings(
-			ctx, p.ID, p.ProjectType, p.AppURL, p.ComposePath, p.RepoURL, updatedNodeIDs, mergedContainers,
+			ctx, p.ID, p.Name, p.ProjectType, p.AppURL, p.ComposePath, p.RepoURL, updatedNodeIDs, mergedContainers,
 		); err != nil {
 			return nil, err
 		}

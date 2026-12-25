@@ -44,6 +44,23 @@ func setupTestServerFull(t *testing.T) (http.Handler, *store.Store, *Server, *au
 	return srv.Router(), st, srv, tm
 }
 
+// mintSession creates a user with the given role and a signed-in session for it.
+func mintSession(t *testing.T, st *store.Store, tm *auth.TokenManager, userID, role string) string {
+	t.Helper()
+	if err := st.CreateUser(t.Context(), store.User{ID: userID, Email: userID + "@nodos.local", Name: role, PasswordHash: "x", Role: role}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	sess, err := st.CreateSession(t.Context(), userID, "192.0.2.1", "test", time.Hour)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	tok, err := tm.Sign(auth.Claims{UserID: userID, Role: role, Scope: auth.ScopeSession, SessionID: sess.ID}, time.Hour)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+	return tok
+}
+
 func setupTestServer(t *testing.T) (http.Handler, *store.Store) {
 	handler, st, _, _ := setupTestServerFull(t)
 	return handler, st
@@ -309,7 +326,7 @@ func TestLoginRateLimit(t *testing.T) {
 }
 
 func TestSSRFAndRBACAndDeployLock(t *testing.T) {
-	handler, _, srv, tm := setupTestServerFull(t)
+	handler, st, srv, tm := setupTestServerFull(t)
 
 	// Log in as seeded owner
 	rr := doReq(t, handler, http.MethodPost, "/api/v1/auth/login", "", nil, map[string]string{
@@ -380,10 +397,7 @@ func TestSSRFAndRBACAndDeployLock(t *testing.T) {
 	}
 
 	// 2. shell_exec RBAC: operator must get 403 Forbidden, owner must pass RBAC gate
-	opTok, err := tm.SignToken("u-op-1", "op@nodos.local", "Operator", "operator", time.Hour)
-	if err != nil {
-		t.Fatalf("sign operator token: %v", err)
-	}
+	opTok := mintSession(t, st, tm, "u-op-1", "operator")
 	opCmdRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+enrRes.NodeID+"/command", opTok, nil, map[string]any{
 		"action": "shell_exec", "target": "id",
 	})
@@ -608,12 +622,9 @@ func TestTOTP2FAAndScopedWSTicketAndHSTS(t *testing.T) {
 
 func TestProjectHealthAuditAndSettings(t *testing.T) {
 	t.Setenv("NODOS_ALLOW_PRIVATE_TARGETS", "true")
-	handler, _, _, tm := setupTestServerFull(t)
+	handler, st, _, tm := setupTestServerFull(t)
 
-	tok, err := tm.SignToken("u-owner-audit", "owner@nodos.local", "Owner", "owner", time.Hour)
-	if err != nil {
-		t.Fatalf("sign token: %v", err)
-	}
+	tok := mintSession(t, st, tm, "u-owner-audit", "owner")
 
 	exposeEnv := true
 	mockApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -735,7 +746,7 @@ func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
 		t.Fatalf("enroll node: %v", err)
 	}
 
-	opTok, _ := tm.SignToken("u-op", "op@nodos.local", "Operator", "operator", time.Hour)
+	opTok := mintSession(t, st, tm, "u-op", "operator")
 	// Operator cannot call process_stop_permanent
 	opRR := doReq(t, handler, http.MethodPost, "/api/v1/nodes/"+node.ID+"/command", opTok, nil, map[string]any{
 		"action": "process_stop_permanent", "target": "1234", "args": map[string]string{"password": testAdminPassword},
@@ -790,12 +801,9 @@ func TestProcessStopPermanentPasswordAndAuditSanitization(t *testing.T) {
 
 func TestProjectAutoDiscoverAPIs(t *testing.T) {
 	t.Setenv("NODOS_ALLOW_PRIVATE_TARGETS", "true")
-	handler, _, _, tm := setupTestServerFull(t)
+	handler, st, _, tm := setupTestServerFull(t)
 
-	tok, err := tm.SignToken("u-disc", "owner@nodos.local", "Owner", "owner", time.Hour)
-	if err != nil {
-		t.Fatalf("sign token: %v", err)
-	}
+	tok := mintSession(t, st, tm, "u-disc", "owner")
 
 	var srvURL string
 	mux := http.NewServeMux()
@@ -874,10 +882,7 @@ func TestProjectAutoLinkDockerAndManualAssign(t *testing.T) {
 		t.Fatalf("enroll node: %v", err)
 	}
 
-	tok, err := tm.SignToken("u-docker", "owner@nodos.local", "Owner", "owner", time.Hour)
-	if err != nil {
-		t.Fatalf("sign token: %v", err)
-	}
+	tok := mintSession(t, st, tm, "u-docker", "owner")
 
 	// Create Beta project first so label matching on metrics ingest can bind beta-worker to Beta App
 	betaRR := doReq(t, handler, http.MethodPost, "/api/v1/projects", tok, nil, map[string]any{
@@ -1023,10 +1028,7 @@ func TestProjectAutoDiscoverDatabasesAndAssign(t *testing.T) {
 		t.Fatalf("save metrics batch: %v", err)
 	}
 
-	tok, err := tm.SignToken("u-db-owner", "owner@nodos.local", "Owner", "owner", time.Hour)
-	if err != nil {
-		t.Fatalf("sign token: %v", err)
-	}
+	tok := mintSession(t, st, tm, "u-db-owner", "owner")
 
 	// Create Shop App (VPS project); auto-link Docker + DB discovery should bind shop_db and shop_redis
 	createRR := doReq(t, handler, http.MethodPost, "/api/v1/projects", tok, nil, map[string]any{

@@ -1,288 +1,253 @@
+import { useMemo, useRef, useState } from 'react'
+import { UptimeBucket } from '../types'
+
+const GOOD = new Set(['online', 'connected', 'healthy', 'running', 'succeeded', 'completed', 'resolved', 'active'])
+const WAIT = new Set(['degraded', 'pending', 'acknowledged', 'warning', 'rolled_back', 'stale', 'restarting', 'activating'])
+const QUIET = new Set(['info', 'paused', 'unknown', 'unregistered', 'inactive', 'created', ''])
+
 export function StatusBadge({ status }: { status: string }) {
   const s = (status || '').toLowerCase()
-  if (s === 'online' || s === 'connected' || s === 'healthy' || s === 'running' || s === 'succeeded' || s === 'completed' || s === 'resolved') {
-    return (
-      <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald/15 px-2.5 py-1 text-xs font-medium text-[#1b7a46]">
-        <span className="h-1.5 w-1.5 rounded-full bg-emerald" />
-        {status}
-      </span>
-    )
-  }
-  if (s === 'degraded' || s === 'pending' || s === 'acknowledged' || s === 'warning' || s === 'rolled_back') {
-    return (
-      <span className="inline-flex items-center gap-1.5 rounded-full bg-amber px-2.5 py-1 text-xs font-semibold text-ink-primary">
-        <span className="h-1.5 w-1.5 rounded-full bg-ink-primary" />
-        {status}
-      </span>
-    )
-  }
+  const [box, dot] = GOOD.has(s)
+    ? ['bg-ok-soft text-ok', 'bg-emerald']
+    : WAIT.has(s)
+      ? ['bg-warn-soft text-warn-ink', 'bg-amber']
+      : QUIET.has(s)
+        ? ['bg-surface-tile text-ink-secondary', 'bg-ink-micro']
+        : ['bg-danger-soft text-danger', 'bg-vermilion']
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full bg-vermilion/15 px-2.5 py-1 text-xs font-semibold text-vermilion">
-      <span className="h-1.5 w-1.5 rounded-full bg-vermilion" />
-      {status || 'unknown'}
+    <span className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-semibold ${box}`}>
+      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} aria-hidden="true" />
+      {(status || 'unknown').replace(/_/g, ' ')}
     </span>
   )
 }
 
-export interface BarItem {
-  label: string
-  value: number
-}
-
-export function StackedBarChart({ items, height = 150 }: { items: BarItem[]; height?: number }) {
-  if (!items || items.length === 0) {
-    return (
-      <div
-        className="flex items-center justify-center text-xs text-ink-secondary"
-        style={{ height }}
-      >
-        No VPS telemetry yet.
-      </div>
-    )
-  }
-
+/** A usage bar with its number. It turns amber at 75% and red at 90%, and says so in words for screen readers. */
+export function Meter({ label, pct, detail }: { label: string; pct: number; detail?: string }) {
+  const v = Math.max(0, Math.min(100, pct || 0))
+  const high = v >= 90 ? 'critical' : v >= 75 ? 'high' : ''
   return (
-    <div className="flex items-end justify-between gap-3 pt-4" style={{ height }}>
-      {items.map((it, idx) => {
-        const clamped = Math.max(4, Math.min(100, Math.round(it.value)))
-        return (
-          <div key={idx} className="group flex h-full flex-1 flex-col items-center gap-2">
-            <span className="text-xs font-medium text-ink-secondary tabular-nums-ramos">
-              {Math.round(it.value)}%
-            </span>
-            <div className="relative flex w-full max-w-[44px] flex-1 items-end overflow-hidden rounded-[14px] bg-surface-tile">
-              <div
-                className="w-full rounded-[14px] bg-vermilion transition-all duration-500 group-hover:brightness-110"
-                style={{ height: `${clamped}%` }}
-              />
-            </div>
-            <span className="max-w-[64px] truncate text-xs text-ink-micro">{it.label}</span>
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-export interface DualBarItem {
-  label: string
-  primary: number
-  secondary: number
-}
-
-export function DualCapsuleChart({
-  items,
-  primaryLabel = 'Memory',
-  secondaryLabel = 'Network',
-}: {
-  items: DualBarItem[]
-  primaryLabel?: string
-  secondaryLabel?: string
-}) {
-  if (!items || items.length === 0) {
-    return (
-      <div className="flex h-[156px] items-center justify-center text-xs text-ink-secondary">
-        No resource telemetry yet.
-      </div>
-    )
-  }
-  const maxVal = Math.max(10, ...items.flatMap((x) => [x.primary, x.secondary]))
-
-  return (
-    <div className="space-y-3">
-      <div className="flex items-center gap-4 text-xs text-ink-secondary">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-violet" />
-          {primaryLabel}
+    <div className="min-w-0 text-xs">
+      <div className="flex items-baseline justify-between gap-2 text-ink-secondary">
+        <span className="min-w-7 truncate">
+          {label}
+          {detail && <span className="text-ink-micro"> {detail}</span>}
         </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-amber" />
-          {secondaryLabel}
+        <span className={`min-w-8 shrink-0 text-right font-mono font-semibold ${high === 'critical' ? 'text-danger' : high ? 'text-warn-ink' : 'text-ink-primary'}`}>
+          {v.toFixed(v < 10 ? 1 : 0)}%{high && <span className="sr-only"> {high}</span>}
         </span>
       </div>
-      <div className="flex h-[132px] items-end justify-between gap-2.5">
-        {items.map((it, idx) => (
-          <div key={idx} className="flex h-full flex-1 flex-col items-center justify-end gap-2">
-            <div className="flex h-full w-full items-end justify-center gap-1.5">
-              <div
-                className="w-3 rounded-full bg-violet transition-all duration-500"
-                style={{ height: `${Math.max(8, (it.primary / maxVal) * 100)}%` }}
-                title={`${primaryLabel}: ${it.primary.toFixed(1)}%`}
-              />
-              <div
-                className="w-3 rounded-full bg-amber transition-all duration-500"
-                style={{ height: `${Math.max(8, (it.secondary / maxVal) * 100)}%` }}
-                title={`${secondaryLabel}: ${it.secondary.toFixed(1)}%`}
-              />
-            </div>
-            <span className="text-xs text-ink-micro">{it.label}</span>
-          </div>
-        ))}
+      <div className="mt-1 h-2 overflow-hidden rounded-full bg-surface-tile" aria-hidden="true">
+        <div className={`h-full rounded-full ${high === 'critical' ? 'bg-vermilion' : high ? 'bg-amber' : 'bg-emerald'}`} style={{ width: `${v}%` }} />
       </div>
     </div>
   )
 }
 
-function downsampleSeries(vals: number[], maxPoints: number): number[] {
-  if (vals.length <= maxPoints) return vals
-  const buckets = maxPoints - 1
-  const headCount = vals.length - 1
-  const out: number[] = []
-  for (let b = 0; b < buckets; b++) {
-    const start = Math.floor((b * headCount) / buckets)
-    const end = Math.max(start + 1, Math.floor(((b + 1) * headCount) / buckets))
-    let sum = 0
-    for (let i = start; i < end; i++) {
-      sum += vals[i]
-    }
-    out.push(sum / (end - start))
-  }
-  out.push(vals[vals.length - 1])
-  return out
+export interface ChartPoint {
+  /** Position on the time axis, in ms. */
+  t: number
+  v: number
+  /** Highest value inside this point's interval, when v is an average. */
+  peak?: number
 }
 
-export function LatencyLineChart({
-  values,
-  badgeText,
-  badgeTone = 'ok',
-  unit = 'ms',
-  maxScale,
-  emptyText = 'No API latency samples recorded yet.',
-}: {
-  values: number[]
-  badgeText?: string
-  badgeTone?: 'ok' | 'error'
-  unit?: string
-  maxScale?: number
+interface TimeChartProps {
+  title: string
+  points: ChartPoint[]
+  format: (v: number) => string
+  /** Fixed top of the scale, such as 100 for a percentage. */
+  max?: number
   emptyText?: string
-}) {
-  const badge = badgeText ? (
-    <span
-      className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-        badgeTone === 'error'
-          ? 'bg-vermilion text-white'
-          : 'bg-emerald/15 text-[#146c3e]'
-      }`}
-    >
-      {badgeText}
-    </span>
-  ) : null
+  /** Text for a point's position; the default is its time. */
+  xLabel?: (p: ChartPoint, index: number) => string
+}
 
-  if (!values || values.length === 0) {
+function clock(t: number, spanMs: number): string {
+  const d = new Date(t)
+  return spanMs > 36 * 3600 * 1000
+    ? d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+}
+
+/** One line over time, with a crosshair that follows the pointer or the arrow keys. */
+export function TimeChart({ title, points, format, max, emptyText = 'No samples yet.', xLabel }: TimeChartProps) {
+  const [active, setActive] = useState<number | null>(null)
+  const plot = useRef<HTMLDivElement>(null)
+
+  const chart = useMemo(() => {
+    if (points.length === 0) return null
+    const t0 = points[0].t
+    const span = Math.max(1, points[points.length - 1].t - t0)
+    const highest = Math.max(...points.map((p) => p.peak ?? p.v))
+    const top = max !== undefined ? Math.max(max, highest) : highest > 0 ? highest * 1.15 : 1
+    const xy = points.map((p) => ({ x: points.length === 1 ? 50 : ((p.t - t0) / span) * 100, y: 100 - (Math.max(0, p.v) / top) * 100 }))
+    // A gap much longer than usual means nothing was recorded, so the line breaks instead of inventing values.
+    const steps = points
+      .slice(1)
+      .map((p, i) => p.t - points[i].t)
+      .sort((a, b) => a - b)
+    const gap = (steps[Math.floor(steps.length / 2)] || 0) * 4
+    const parts: string[][] = [[]]
+    xy.forEach((c, i) => {
+      if (i > 0 && gap > 0 && points[i].t - points[i - 1].t > gap) parts.push([])
+      parts[parts.length - 1].push(`${c.x.toFixed(2)},${c.y.toFixed(2)}`)
+    })
+    const avg = points.reduce((sum, p) => sum + p.v, 0) / points.length
+    return { t0, span, highest, top, xy, parts, avg }
+  }, [points, max])
+
+  if (!chart) {
     return (
-      <div className="space-y-2">
-        {badge && <div className="flex justify-end">{badge}</div>}
-        <div className="flex h-[132px] items-center justify-center rounded-[14px] bg-surface-subtle text-xs text-ink-secondary">
-          {emptyText}
-        </div>
-      </div>
+      <figure>
+        <figcaption className="text-sm font-semibold">{title}</figcaption>
+        <div className="mt-2 flex h-[148px] items-center justify-center rounded-[14px] bg-surface-outer px-4 text-center text-xs text-ink-secondary">{emptyText}</div>
+      </figure>
     )
   }
 
-  const sampled = downsampleSeries(values, 48)
-  const pts = sampled.length === 1 ? [sampled[0], sampled[0]] : sampled
-  const showDots = sampled.length <= 12
-  const rawMax = Math.max(10, ...pts)
-  const yMax = maxScale && maxScale >= rawMax ? maxScale : Math.ceil(rawMax * 1.15)
-  const yMid = Math.round(yMax / 2)
+  const last = points.length - 1
+  const i = active === null ? null : Math.min(active, last)
+  const label = (idx: number) => (xLabel ? xLabel(points[idx], idx) : clock(points[idx].t, chart.span))
 
-  const coords = pts.map((v, i) => {
-    const clamped = Math.max(0, Math.min(yMax, v))
-    const xPct = (i / (pts.length - 1)) * 100
-    const yPct = 96 - (clamped / yMax) * 92
-    return { xPct, yPct, v }
-  })
-  const linePoints = coords.map((c) => `${c.xPct.toFixed(2)},${c.yPct.toFixed(2)}`).join(' ')
-  const areaPoints = `0,98 ${linePoints} 100,98`
+  const pick = (clientX: number) => {
+    const box = plot.current?.getBoundingClientRect()
+    if (!box) return
+    const x = ((clientX - box.left) / box.width) * 100
+    let best = 0
+    chart.xy.forEach((c, idx) => {
+      if (Math.abs(c.x - x) < Math.abs(chart.xy[best].x - x)) best = idx
+    })
+    setActive(best)
+  }
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const at = i ?? last
+    const next = e.key === 'ArrowLeft' ? at - 1 : e.key === 'ArrowRight' ? at + 1 : e.key === 'Home' ? 0 : e.key === 'End' ? last : null
+    if (next === null) return
+    e.preventDefault()
+    setActive(Math.max(0, Math.min(last, next)))
+  }
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between text-xs text-ink-micro">
-        <span>{values.length} samples</span>
-        {badge}
-      </div>
-      <div className="flex h-[150px] items-stretch gap-2.5">
-        <div className="flex flex-col justify-between py-0.5 text-right font-mono text-xs text-ink-micro tabular-nums-ramos">
-          <span>{`${yMax}${unit}`}</span>
-          <span>{`${yMid}${unit}`}</span>
-          <span>{`0${unit}`}</span>
+    <figure className="min-w-0">
+      <figcaption className="flex flex-wrap items-baseline justify-between gap-x-3">
+        <span className="text-sm font-semibold">{title}</span>
+        <span className="text-xs text-ink-secondary">
+          now <span className="font-mono font-semibold text-ink-primary">{format(points[last].v)}</span>, average {format(chart.avg)}, peak {format(chart.highest)}
+        </span>
+      </figcaption>
+      <div className="mt-2 flex h-[128px] gap-2">
+        <div className="flex w-[4.75rem] shrink-0 flex-col justify-between whitespace-nowrap text-right font-mono text-xs leading-none text-ink-micro" aria-hidden="true">
+          <span>{format(chart.top)}</span>
+          <span>{format(chart.top / 2)}</span>
+          <span>{format(0)}</span>
         </div>
-        <div className="relative flex-1">
-          <svg
-            viewBox="0 0 100 100"
-            preserveAspectRatio="none"
-            className="h-full w-full overflow-visible"
-          >
-            {[4, 50, 96].map((yPos) => (
-              <line
-                key={yPos}
-                x1="0"
-                x2="100"
-                y1={yPos}
-                y2={yPos}
-                stroke="#D4D4D4"
-                strokeWidth="1"
-                strokeDasharray="3 3"
-                vectorEffect="non-scaling-stroke"
-              />
+        <div
+          ref={plot}
+          tabIndex={0}
+          role="slider"
+          aria-label={`${title}. Use the arrow keys to read values.`}
+          aria-valuemin={0}
+          aria-valuemax={last}
+          aria-valuenow={i ?? last}
+          aria-valuetext={`${label(i ?? last)}: ${format(points[i ?? last].v)}`}
+          onPointerMove={(e) => pick(e.clientX)}
+          onPointerDown={(e) => pick(e.clientX)}
+          onPointerLeave={() => setActive(null)}
+          onBlur={() => setActive(null)}
+          onKeyDown={onKeyDown}
+          className="relative min-w-0 flex-1 touch-pan-y"
+        >
+          <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="h-full w-full overflow-visible" aria-hidden="true">
+            {[0, 50, 100].map((y) => (
+              <line key={y} x1="0" x2="100" y1={y} y2={y} stroke="var(--color-hairline)" strokeWidth="1" vectorEffect="non-scaling-stroke" />
             ))}
-            <polygon points={areaPoints} fill="rgba(217, 56, 20, 0.10)" />
-            <polyline
-              fill="none"
-              stroke="#D93814"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              vectorEffect="non-scaling-stroke"
-              points={linePoints}
-            />
+            {chart.parts.map((part, k) => (
+              <g key={k}>
+                {part.length > 1 && (
+                  <polygon points={`${part[0].split(',')[0]},100 ${part.join(' ')} ${part[part.length - 1].split(',')[0]},100`} fill="var(--color-vermilion)" fillOpacity="0.1" />
+                )}
+                <polyline
+                  points={part.length > 1 ? part.join(' ') : `${part[0]} ${part[0]}`}
+                  fill="none"
+                  stroke="var(--color-vermilion)"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </g>
+            ))}
           </svg>
-          {showDots &&
-            coords.map((c, idx) => (
+          {i !== null && (
+            <>
+              <span className="pointer-events-none absolute inset-y-0 w-px bg-ink-micro" style={{ left: `${chart.xy[i].x}%` }} />
               <span
-                key={idx}
-                className="pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white bg-vermilion"
-                style={{ left: `${c.xPct}%`, top: `${c.yPct}%` }}
-                title={`${c.v.toFixed(1)}${unit}`}
+                className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-canvas bg-vermilion"
+                style={{ left: `${chart.xy[i].x}%`, top: `${chart.xy[i].y}%` }}
               />
-            ))}
+              <span
+                className={`pointer-events-none absolute top-0 z-10 whitespace-nowrap rounded-[10px] border border-hairline bg-canvas px-2.5 py-1.5 text-xs shadow-card-float ${
+                  chart.xy[i].x > 50 ? '-translate-x-[calc(100%+8px)]' : 'translate-x-2'
+                }`}
+                style={{ left: `${chart.xy[i].x}%` }}
+              >
+                <span className="font-mono font-semibold text-ink-primary">{format(points[i].v)}</span>
+                {points[i].peak !== undefined && points[i].peak! > points[i].v * 1.05 && <span className="text-ink-secondary"> (peak {format(points[i].peak!)})</span>}
+                <span className="block text-ink-secondary">{label(i)}</span>
+              </span>
+            </>
+          )}
         </div>
       </div>
-    </div>
+      <div className="ml-[5.25rem] mt-1.5 flex justify-between text-xs text-ink-micro" aria-hidden="true">
+        <span>{label(0)}</span>
+        {last > 0 && <span>{label(last)}</span>}
+      </div>
+    </figure>
   )
 }
 
-export function MultiSegmentBar({
-  segments,
-}: {
-  segments: { label: string; pct: number; color: 'amber' | 'emerald' | 'violet' | 'tile' }[]
-}) {
-  const colorMap = {
-    amber: 'bg-amber',
-    emerald: 'bg-emerald',
-    violet: 'bg-violet',
-    tile: 'bg-surface-tile',
-  }
+export function formatPct(v: number): string {
+  if (v < 0) return 'no data'
+  // Never round a real outage up to a clean 100%.
+  if (v < 100 && v > 99.99) return '99.99%'
+  return `${v === 100 ? '100' : v.toFixed(v >= 99 ? 2 : 1)}%`
+}
+
+export function bucketText(b: UptimeBucket): string {
+  if (b.checks === 0) return 'not checked'
+  const failed = b.checks - b.ok
+  return `${failed === 0 ? `all ${b.checks} checks passed` : `${failed} of ${b.checks} checks failed`}${b.ok > 0 ? `, average ${Math.round(b.avg_ms)} ms` : ''}`
+}
+
+/** One bar per period. The failed share is drawn in red from the top, so it reads without color too. */
+export function UptimeBars({ buckets, label, tall }: { buckets: UptimeBucket[]; label: string; tall?: boolean }) {
+  const [active, setActive] = useState<number | null>(null)
+  const bad = buckets.filter((b) => b.checks > b.ok).length
+  const when = (b: UptimeBucket) => new Date(b.start).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  const shown = active !== null ? buckets[active] : null
   return (
-    <div className="space-y-2.5">
-      <div className="flex h-3 w-full overflow-hidden rounded-full bg-surface-tile">
-        {segments.map((seg, idx) => (
-          <div
-            key={idx}
-            className={`${colorMap[seg.color]} h-full transition-all duration-500`}
-            style={{ width: `${Math.max(2, seg.pct)}%` }}
-            title={`${seg.label}: ${seg.pct.toFixed(1)}%`}
-          />
-        ))}
+    <div className="relative min-w-0">
+      <div role="img" aria-label={`${label}: ${bad === 0 ? 'no failed checks' : `failed checks in ${bad} of ${buckets.length} periods`}`} className={`flex items-stretch gap-[2px] ${tall ? 'h-12' : 'h-7'}`} onPointerLeave={() => setActive(null)}>
+        {buckets.map((b, i) => {
+          const failed = b.checks > 0 ? 1 - b.ok / b.checks : 0
+          return (
+            <span key={b.start} onPointerEnter={() => setActive(i)} className={`flex min-w-0 flex-1 flex-col overflow-hidden rounded-[3px] ${b.checks === 0 ? 'bg-surface-tile' : 'bg-emerald'} ${active === i ? 'brightness-125' : ''}`}>
+              {failed > 0 && <span className="w-full border-b-2 border-canvas bg-vermilion" style={{ height: `${Math.max(30, failed * 100)}%` }} />}
+            </span>
+          )
+        })}
       </div>
-      <div className="flex flex-wrap items-center gap-4 text-xs text-ink-secondary">
-        {segments.map((seg, idx) => (
-          <span key={idx} className="inline-flex items-center gap-1.5">
-            <span className={`h-2 w-2 rounded-full ${colorMap[seg.color]}`} />
-            {seg.label} ({seg.pct.toFixed(0)}%)
-          </span>
-        ))}
-      </div>
+      {shown && (
+        <span
+          className={`pointer-events-none absolute bottom-full z-10 mb-1.5 w-max max-w-[240px] rounded-[10px] border border-hairline bg-canvas px-2.5 py-1.5 text-xs shadow-card-float ${active! < buckets.length / 2 ? 'left-0' : 'right-0'}`}
+        >
+          <span className="font-semibold text-ink-primary">{bucketText(shown)}</span>
+          <span className="block text-ink-secondary">from {when(shown)}</span>
+        </span>
+      )}
     </div>
   )
 }
