@@ -406,6 +406,14 @@ mv -f "${BIN_PATH}.tmp" "$BIN_PATH"
 
 if [ "$UPDATE" = 1 ]; then
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    # Older installs capped the agent at 48M, too little for apt to read its package cache.
+    # Only that old default is raised; a limit somebody chose stays.
+    UNIT="/etc/systemd/system/nodos-agent.service"
+    if [ -f "$UNIT" ] && grep -qx 'MemoryMax=48M' "$UNIT"; then
+      sed -i 's/^MemoryMax=48M$/MemoryMax=160M/' "$UNIT"
+      systemctl daemon-reload
+      echo "[nodos-agent] Memory limit raised from 48M to 160M."
+    fi
     systemctl restart nodos-agent
     echo "[nodos-agent] Updated and restarted."
   else
@@ -434,7 +442,7 @@ ExecStart=$BIN_PATH --config /etc/nodos/agent.json
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
-MemoryMax=48M
+MemoryMax=160M
 
 [Install]
 WantedBy=multi-user.target

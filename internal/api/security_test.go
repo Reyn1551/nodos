@@ -261,6 +261,12 @@ func TestAgentDownloadChecksumAndInstallScript(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("install.sh does not parse: %v %s", err, out)
 	}
+	// apt maps about 57 MB of package cache, so a new unit needs more than the old 48M,
+	// and an update has to raise that old default before it restarts the agent.
+	raise, restart := strings.Index(script, `sed -i 's/^MemoryMax=48M$/MemoryMax=160M/'`), strings.Index(script, "systemctl restart nodos-agent")
+	if !strings.Contains(script, "\nMemoryMax=160M\n") || strings.Contains(script, "\nMemoryMax=48M\n") || raise < 0 || restart < raise {
+		t.Fatal("install.sh must set MemoryMax=160M on install and raise the old 48M on update")
+	}
 }
 
 func TestProjectRenameAndSecretDelete(t *testing.T) {
