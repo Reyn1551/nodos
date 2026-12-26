@@ -53,8 +53,13 @@ type Runner struct {
 	lastUpdatesAt       time.Time
 	lastSecurityAt      time.Time
 	readySecurity       *protocol.HostSecurity // finished snapshot waiting for the next batch
+	readyUpdates        *protocol.UpdateStatus // same, for the package update check
 	cachedDockerStatus  string
 	cachedSystemdStatus string
+
+	// Slow samplers, fields so tests can replace them.
+	sampleUpdates  func(context.Context) *protocol.UpdateStatus
+	sampleSecurity func(context.Context) *protocol.HostSecurity
 }
 
 func NewRunner(cfg AgentConfig, configPath, version string, log *slog.Logger) *Runner {
@@ -75,6 +80,8 @@ func NewRunner(cfg AgentConfig, configPath, version string, log *slog.Logger) *R
 		host:            collector.NewHostCollector(),
 		docker:          collector.NewDockerCollector(""),
 		metricsInterval: interval,
+		sampleUpdates:   collector.SampleOSUpdates,
+		sampleSecurity:  collector.SampleHostSecurity,
 	}
 }
 
@@ -324,11 +331,14 @@ func (r *Runner) sampleMetricsPayload(ctx context.Context) protocol.MetricsBatch
 	}
 	security := r.readySecurity
 	r.readySecurity = nil
+	updates := r.readyUpdates
+	r.readyUpdates = nil
 	r.cacheMu.Unlock()
 
 	payload := protocol.MetricsBatchPayload{
 		Host:     r.host.SampleHost(),
 		Security: security,
+		Updates:  updates,
 	}
 
 	if needDocker {
@@ -359,23 +369,37 @@ func (r *Runner) sampleMetricsPayload(ctx context.Context) protocol.MetricsBatch
 		r.lastCronAt = now
 		r.cacheMu.Unlock()
 	}
-	if needUpdates {
-		payload.Updates = collector.SampleOSUpdates(ctx)
-	}
-	if needSecurity {
-		// Reading a day of SSH logs can take seconds, so it runs beside the metrics loop.
-		go func() {
-			snap := collector.SampleHostSecurity(ctx)
-			r.cacheMu.Lock()
-			defer r.cacheMu.Unlock()
-			if ctx.Err() != nil {
-				r.lastSecurityAt = time.Time{} // cut short by a reconnect: sample again
-				return
-			}
-			r.readySecurity = snap
-		}()
+	if needUpdates || needSecurity {
+		go r.sampleSlow(ctx, needUpdates, needSecurity)
 	}
 	return payload
+}
+
+// sampleSlow runs the checks that can take many seconds on a busy host (package manager, a day of
+// SSH logs) beside the metrics loop: the control plane drops a connection that stays silent too long.
+// They run one after the other because their child processes share the agent's small memory limit.
+// Each result goes out with the next batch.
+func (r *Runner) sampleSlow(ctx context.Context, updates, security bool) {
+	if updates {
+		st := r.sampleUpdates(ctx)
+		r.cacheMu.Lock()
+		if ctx.Err() != nil {
+			r.lastUpdatesAt = time.Time{} // cut short by a reconnect: sample again
+		} else {
+			r.readyUpdates = st
+		}
+		r.cacheMu.Unlock()
+	}
+	if security {
+		snap := r.sampleSecurity(ctx)
+		r.cacheMu.Lock()
+		if ctx.Err() != nil {
+			r.lastSecurityAt = time.Time{}
+		} else {
+			r.readySecurity = snap
+		}
+		r.cacheMu.Unlock()
+	}
 }
 
 func (r *Runner) sendMetrics(ctx context.Context, conn *websocket.Conn) error {

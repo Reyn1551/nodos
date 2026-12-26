@@ -7,7 +7,7 @@ import (
 
 // AgentVersion is the nodos-agent version this source tree builds. The control plane compares it
 // with what each server reports to point out agents that need an update.
-const AgentVersion = "1.2.0"
+const AgentVersion = "1.2.1"
 
 const (
 	MsgHeartbeat    = "heartbeat"
