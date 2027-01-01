@@ -207,6 +207,18 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+	case "os_update_status":
+		req.Target, req.Args = "", nil
+	case "os_update_start":
+		if claims == nil || (!strings.EqualFold(claims.Role, "owner") && !strings.EqualFold(claims.Role, "admin")) {
+			writeError(w, http.StatusForbidden, "installing updates requires owner or admin role")
+			return
+		}
+		if !protocol.ValidUpdateScope(req.Args["scope"]) {
+			writeError(w, http.StatusBadRequest, "scope must be refresh, security or all")
+			return
+		}
+		req.Target, req.Args = "", map[string]string{"scope": req.Args["scope"]}
 	case "process_signal":
 		pid, err := strconv.Atoi(req.Target)
 		if err != nil || pid <= 1 {
@@ -250,7 +262,9 @@ func (s *Server) handleNodeCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.audit(r, "node."+req.Action, "vps_node", nodeID, fmt.Sprintf("target=%s args=%v", req.Target, req.Args))
+	if req.Action != "os_update_status" { // polled every few seconds and changes nothing
+		s.audit(r, "node."+req.Action, "vps_node", nodeID, fmt.Sprintf("target=%s args=%v", req.Target, req.Args))
+	}
 	resp, err := s.hub.SendCommand(r.Context(), nodeID, req)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())

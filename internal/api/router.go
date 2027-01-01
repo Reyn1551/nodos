@@ -171,7 +171,8 @@ func (s *Server) Router() http.Handler {
 		pr.Get("/api/v1/docker/{nodeId}/containers/{cid}/logs", s.handleContainerLogs)
 		pr.Get("/api/v1/docker/{nodeId}/compose", s.handleGetCompose)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/docker/{nodeId}/containers/{cid}/action", s.handleContainerAction)
-		pr.With(auth.RequireRole("owner", "admin", "operator")).Put("/api/v1/docker/{nodeId}/compose", s.handleApplyCompose)
+		// A compose file can mount the whole server into a container, so writing one equals root access.
+		pr.With(auth.RequireRole("owner", "admin")).Put("/api/v1/docker/{nodeId}/compose", s.handleApplyCompose)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/docker/containers/{id}/project", s.handleAssignContainerProject)
 
 		// Databases
@@ -201,6 +202,7 @@ func (s *Server) Router() http.Handler {
 		// Alerts, Incidents & Maintenance
 		pr.Get("/api/v1/alerts/rules", s.handleListAlertRules)
 		pr.Get("/api/v1/incidents", s.handleListIncidents)
+		pr.Get("/api/v1/incidents/trend", s.handleIncidentTrend)
 		pr.Get("/api/v1/maintenance", s.handleListMaintenance)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Post("/api/v1/alerts/rules", s.handleCreateAlertRule)
 		pr.With(auth.RequireRole("owner", "admin", "operator")).Patch("/api/v1/alerts/rules/{id}", s.handleToggleAlertRule)

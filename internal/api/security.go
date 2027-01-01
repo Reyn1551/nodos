@@ -40,6 +40,8 @@ func (s *Server) processHostSecurity(ctx context.Context, nodeID string, cur pro
 			Detail: fmt.Sprintf("First login by %s from this address, last seen %s. If this was not you, remove the key or password it used and check the server.", l.User, l.LastAt.Format("2006-01-02 15:04 MST"))})
 	}
 
+	s.reportNewSSHKeys(ctx, nodeID, name, prev, cur)
+
 	if prev == nil || len(prev.ListeningPorts) == 0 {
 		return
 	}
@@ -66,6 +68,29 @@ func (s *Server) processHostSecurity(ctx context.Context, nodeID string, cur pro
 		if !recent[nodeID+e.Title] {
 			s.raiseSecurityEvent(ctx, e)
 		}
+	}
+}
+
+// reportNewSSHKeys raises an event for each key that can log in now and could not before. Adding a key is the
+// usual way to keep access after a break-in, and nothing on the server announces it.
+func (s *Server) reportNewSSHKeys(ctx context.Context, nodeID, name string, prev *protocol.HostSecurity, cur protocol.HostSecurity) {
+	if prev == nil || !prev.SSHKeysRead || !cur.SSHKeysRead {
+		return // nothing complete to compare with
+	}
+	known := map[string]bool{}
+	for _, k := range prev.SSHKeys {
+		known[k.User+" "+k.Fingerprint] = true
+	}
+	for _, k := range cur.SSHKeys {
+		id := k.User + " " + k.Fingerprint
+		if known[id] {
+			continue
+		}
+		known[id] = true
+		s.raiseSecurityEvent(ctx, store.SecurityEvent{Kind: "ssh_key_added", Severity: "warning", NodeID: nodeID,
+			Title: fmt.Sprintf("New SSH key can log in as %s on %s", k.User, name),
+			Detail: fmt.Sprintf("%s %s, comment: %s. If you did not add it, remove the line from ~/.ssh/authorized_keys of %s and check who logged in.",
+				k.Type, k.Fingerprint, nonEmptyOr(cleanLine(k.Comment), "none"), k.User)})
 	}
 }
 

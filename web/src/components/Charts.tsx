@@ -251,3 +251,90 @@ export function UptimeBars({ buckets, label, tall }: { buckets: UptimeBucket[]; 
     </div>
   )
 }
+
+/** Incidents per day, critical stacked on warning. Hover or tap a day for its numbers; the table below has them all. */
+export function IncidentBars({ days }: { days: { date: string; critical: number; warning: number }[] }) {
+  const [active, setActive] = useState<number | null>(null)
+  const top = Math.max(1, ...days.map((d) => d.critical + d.warning))
+  const name = (date: string) => new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: days.length <= 7 ? 'short' : undefined, month: 'short', day: 'numeric' })
+  const shown = active === null ? null : days[active]
+  const ticks = days.length <= 7 ? [] : [0, Math.floor(days.length / 2), days.length - 1]
+  return (
+    <figure className="min-w-0">
+      <figcaption className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-secondary">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-[3px] bg-vermilion" aria-hidden="true" /> Critical
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-[3px] bg-amber" aria-hidden="true" /> Warning
+        </span>
+      </figcaption>
+      <div className="relative mt-3 flex h-36 gap-2" aria-hidden="true">
+        <div className="flex w-8 shrink-0 flex-col justify-between text-right font-mono text-xs leading-none text-ink-micro">
+          <span>{top}</span>
+          <span>0</span>
+        </div>
+        <div className="flex min-w-0 flex-1 border-y border-hairline" onPointerLeave={() => setActive(null)}>
+          {days.map((d, i) => (
+            <div key={d.date} onPointerEnter={() => setActive(i)} onPointerDown={() => setActive(i)} className={`flex h-full min-w-0 flex-1 items-end justify-center px-px ${active === i ? 'bg-surface-tile' : ''}`}>
+              {d.critical + d.warning > 0 && (
+                <div className="flex w-full max-w-6 flex-col gap-[2px] overflow-hidden rounded-t-[4px]" style={{ height: `${Math.max(3, ((d.critical + d.warning) / top) * 100)}%` }}>
+                  {d.critical > 0 && <span className="min-h-[3px] w-full bg-vermilion" style={{ flexGrow: d.critical, flexBasis: 0 }} />}
+                  {d.warning > 0 && <span className="min-h-[3px] w-full bg-amber" style={{ flexGrow: d.warning, flexBasis: 0 }} />}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+        {shown && (
+          <span
+            className={`pointer-events-none absolute top-1 z-10 whitespace-nowrap rounded-[10px] border border-hairline bg-canvas px-2.5 py-1.5 text-xs shadow-card-float ${active! < days.length / 2 ? 'right-1' : 'left-11'}`}
+          >
+            <span className="font-semibold text-ink-primary">{name(shown.date)}</span>
+            <span className="block text-ink-secondary">
+              {shown.critical} critical, {shown.warning} warning
+            </span>
+          </span>
+        )}
+      </div>
+      <div className="ml-10 mt-1.5 flex text-xs text-ink-micro" aria-hidden="true">
+        {ticks.length > 0 ? (
+          <span className="flex w-full justify-between">
+            {ticks.map((i) => (
+              <span key={i}>{name(days[i].date)}</span>
+            ))}
+          </span>
+        ) : (
+          days.map((d) => (
+            <span key={d.date} className="min-w-0 flex-1 text-center">
+              {new Date(`${d.date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short' })}
+            </span>
+          ))
+        )}
+      </div>
+      <details className="mt-3">
+        <summary className="flex items-center text-sm font-medium">Show as a table</summary>
+        <div className="max-h-80 overflow-auto" tabIndex={0} role="region" aria-label="Incidents per day">
+          <table className="w-full max-w-md text-left text-sm">
+            <thead className="text-xs text-ink-secondary">
+              <tr>
+                <th className="py-1.5 pr-3 font-medium">Day</th>
+                <th className="py-1.5 pr-3 text-right font-medium">Critical</th>
+                <th className="py-1.5 text-right font-medium">Warning</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-hairline tabular-nums">
+              {[...days].reverse().map((d) => (
+                <tr key={d.date}>
+                  <td className="py-1.5 pr-3">{name(d.date)}</td>
+                  <td className="py-1.5 pr-3 text-right">{d.critical}</td>
+                  <td className="py-1.5 text-right">{d.warning}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </figure>
+  )
+}

@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +22,11 @@ type HostCollector struct {
 	prevNetRx    uint64
 	prevNetTx    uint64
 	prevSampleAt time.Time
+
+	prevCgroupUsec uint64
+	prevCgroupAt   time.Time
+	prevProcs      map[int]procTimes
+	prevProcsAt    time.Time
 }
 
 func NewHostCollector() *HostCollector {
@@ -118,84 +122,10 @@ func (c *HostCollector) SampleHost() protocol.HostMetrics {
 	}
 }
 
-func (c *HostCollector) SampleProcesses(limit int) []protocol.ProcessInfo {
-	if limit <= 0 {
-		limit = 15
-	}
-	memTotalBytes, _ := readMemInfo()
-	root := procRoot()
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return nil
-	}
-
-	out := make([]protocol.ProcessInfo, 0, 32)
-	pageSize := uint64(os.Getpagesize())
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 0 {
-			continue
-		}
-		statPath := filepath.Join(root, e.Name(), "stat")
-		raw, err := os.ReadFile(statPath)
-		if err != nil {
-			continue
-		}
-		s := string(raw)
-		lpar := strings.IndexByte(s, '(')
-		rpar := strings.LastIndexByte(s, ')')
-		if lpar < 0 || rpar <= lpar {
-			continue
-		}
-		comm := s[lpar+1 : rpar]
-		fields := strings.Fields(s[rpar+2:])
-		if len(fields) < 22 {
-			continue
-		}
-		rssPages, _ := strconv.ParseUint(fields[21], 10, 64)
-		if rssPages == 0 {
-			continue
-		}
-		memBytes := rssPages * pageSize
-		memMB := float64(memBytes) / (1024 * 1024)
-
-		var cpuApprox float64
-		if memTotalBytes > 0 {
-			cpuApprox = round2((float64(memBytes) / float64(memTotalBytes)) * 100)
-		}
-
-		cmdRaw, _ := os.ReadFile(filepath.Join(root, e.Name(), "cmdline"))
-		cmd := strings.ReplaceAll(string(cmdRaw), "\x00", " ")
-		cmd = strings.TrimSpace(cmd)
-		if cmd == "" {
-			cmd = "[" + comm + "]"
-		}
-		if len(cmd) > 120 {
-			cmd = cmd[:120] + "..."
-		}
-		out = append(out, protocol.ProcessInfo{
-			PID:     pid,
-			Name:    comm,
-			User:    "linux",
-			CPUPct:  cpuApprox,
-			MemMB:   round2(memMB),
-			Command: cmd,
-		})
-	}
-
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].MemMB > out[j].MemMB
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out
-}
-
 func (c *HostCollector) sampleCPU() float64 {
+	if pct, ok := c.sampleCgroupCPU(); ok {
+		return pct
+	}
 	raw, err := os.ReadFile(filepath.Join(procRoot(), "stat"))
 	if err != nil {
 		return 0

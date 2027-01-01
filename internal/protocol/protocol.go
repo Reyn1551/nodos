@@ -7,7 +7,7 @@ import (
 
 // AgentVersion is the nodos-agent version this source tree builds. The control plane compares it
 // with what each server reports to point out agents that need an update.
-const AgentVersion = "1.2.1"
+const AgentVersion = "1.3.0"
 
 const (
 	MsgHeartbeat    = "heartbeat"
@@ -125,12 +125,38 @@ type HeartbeatPayload struct {
 
 // UpdateStatus summarizes pending OS package updates discovered by nodos-agent.
 type UpdateStatus struct {
-	Manager         string    `json:"manager"` // apt | dnf | yum | unknown
-	PendingTotal    int       `json:"pending_total"`
-	PendingSecurity int       `json:"pending_security"`
-	RebootRequired  bool      `json:"reboot_required"`
-	CheckedAt       time.Time `json:"checked_at"`
-	Error           string    `json:"error,omitempty"`
+	Manager         string `json:"manager"` // apt | dnf | yum | unknown
+	PendingTotal    int    `json:"pending_total"`
+	PendingSecurity int    `json:"pending_security"`
+	// SecurityPackages names the packages with a security fix, sorted, at most 300.
+	SecurityPackages []string  `json:"security_packages,omitempty"`
+	RebootRequired   bool      `json:"reboot_required"`
+	CheckedAt        time.Time `json:"checked_at"`
+	// ListUpdatedAt is when the package lists were last refreshed from the internet.
+	ListUpdatedAt *time.Time `json:"list_updated_at,omitempty"`
+	Error         string     `json:"error,omitempty"`
+}
+
+// OSUpdateJob describes the latest package update started from Nodos on a host.
+type OSUpdateJob struct {
+	State      string     `json:"state"` // idle | running | done | failed | interrupted
+	Scope      string     `json:"scope,omitempty"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	ExitCode   int        `json:"exit_code"`
+	Log        string     `json:"log,omitempty"` // the end of the log
+}
+
+// OS update scopes.
+const (
+	UpdateScopeRefresh  = "refresh"  // only refresh the package lists
+	UpdateScopeSecurity = "security" // install packages that have a security fix
+	UpdateScopeAll      = "all"      // install every update
+)
+
+// ValidUpdateScope reports whether an agent accepts this scope.
+func ValidUpdateScope(s string) bool {
+	return s == UpdateScopeRefresh || s == UpdateScopeSecurity || s == UpdateScopeAll
 }
 
 // ListeningPort is a socket that accepts connections on the host.
@@ -148,6 +174,14 @@ type SSHSource struct {
 	User   string    `json:"user,omitempty"`
 	Count  int       `json:"count"`
 	LastAt time.Time `json:"last_at"`
+}
+
+// SSHKey is a public key that may log in to an account. The key itself stays on the host.
+type SSHKey struct {
+	User        string `json:"user"`
+	Type        string `json:"type"`
+	Fingerprint string `json:"fingerprint"` // as printed by ssh-keygen -l
+	Comment     string `json:"comment,omitempty"`
 }
 
 // HostSecurity is a snapshot of how well a host is protected. Every string setting is "unknown"
@@ -170,6 +204,9 @@ type HostSecurity struct {
 	FailedLogins   int         `json:"failed_logins_24h"`
 	FailedSources  []SSHSource `json:"failed_sources,omitempty"`
 	AcceptedLogins []SSHSource `json:"accepted_logins,omitempty"`
+
+	SSHKeysRead bool     `json:"ssh_keys_read,omitempty"` // false when the keys below are unavailable
+	SSHKeys     []SSHKey `json:"ssh_keys,omitempty"`
 
 	ExtraRootUsers     []string `json:"extra_root_users,omitempty"`     // uid 0 accounts other than root
 	EmptyPasswordUsers []string `json:"empty_password_users,omitempty"` // accounts with no password set

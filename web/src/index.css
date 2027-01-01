@@ -129,6 +129,23 @@
     color: var(--color-accent);
   }
 
+  /* A flex summary loses the browser's own triangle, so it gets a chevron that turns when it opens. */
+  summary.flex::after {
+    content: '';
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    margin: -3px 4px 0 10px;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+  }
+
+  details[open] > summary.flex::after {
+    margin-top: 4px;
+    transform: rotate(225deg);
+  }
+
   /* Keyboard focus is visible on every control, including ones that set no style of their own. */
   :where(button, a, summary, select, input, textarea, [tabindex]):focus-visible {
     outline: 2px solid var(--color-vermilion);

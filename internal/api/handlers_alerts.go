@@ -150,6 +150,19 @@ func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+func (s *Server) handleIncidentTrend(w http.ResponseWriter, r *http.Request) {
+	days := 7
+	if r.URL.Query().Get("days") == "30" {
+		days = 30
+	}
+	trend, err := s.store.IncidentTrend(r.Context(), days, time.Now())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, trend)
+}
+
 func (s *Server) handleAckIncident(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	claims := auth.UserFromContext(r.Context())

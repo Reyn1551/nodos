@@ -281,6 +281,9 @@ func sampleAccounts(h *protocol.HostSecurity) {
 	}
 	shadow, _ := os.ReadFile(hostPath("/etc/shadow"))
 	h.ExtraRootUsers, h.EmptyPasswordUsers = inspectAccounts(string(passwd), string(shadow))
+	if !inContainerMode() { // home directories are not mounted into the container
+		h.SSHKeys, h.SSHKeysRead = sampleSSHKeys(string(passwd))
+	}
 }
 
 // inspectAccounts returns uid 0 accounts other than root, and login accounts whose password is empty.

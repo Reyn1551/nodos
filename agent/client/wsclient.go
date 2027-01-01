@@ -321,6 +321,10 @@ func (r *Runner) sampleMetricsPayload(ctx context.Context) protocol.MetricsBatch
 	needSystemd := r.lastSystemdAt.IsZero() || now.Sub(r.lastSystemdAt) >= systemdSampleInterval
 	needCron := r.lastCronAt.IsZero() || now.Sub(r.lastCronAt) >= cronSampleInterval
 	needUpdates := r.lastUpdatesAt.IsZero() || now.Sub(r.lastUpdatesAt) >= updatesSampleInterval
+	// Count again soon after an update from Nodos ends, even if this agent was restarted by it.
+	if done := collector.OSUpdateLogTime(); done.After(r.lastUpdatesAt) && now.Sub(done) > 5*time.Second {
+		needUpdates = true
+	}
 	if needUpdates {
 		// Claim the slot before sampling so a concurrent sample does not run the package manager twice.
 		r.lastUpdatesAt = now
@@ -663,6 +667,22 @@ func (r *Runner) handleCommand(ctx context.Context, req protocol.CommandRequest)
 			return resp
 		}
 		resp.Success = true
+
+	case "os_update_start":
+		if err := collector.StartOSUpdate(ctx, req.Args["scope"]); err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		resp.Success = true
+
+	case "os_update_status":
+		raw, err := json.Marshal(collector.OSUpdateStatus(ctx))
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		resp.Success = true
+		resp.Data = raw
 
 	case "project_inspect":
 		res, err := collector.InspectProject(ctx, req.Target)

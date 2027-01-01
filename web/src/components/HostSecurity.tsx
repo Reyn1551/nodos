@@ -2,6 +2,7 @@ import { CheckCircle2, HelpCircle, TriangleAlert } from 'lucide-react'
 import { HostSecurityView, SecurityFinding, SSHSource } from '../types'
 import { timeAgo } from '../lib/api'
 import { AcceptRisk } from './AcceptRisk'
+import { ServerUpdates } from './ServerUpdates'
 import { CodeBlock, Notice, SeverityPill, Steps } from './ui'
 
 type Verdict = 'good' | 'bad' | 'unknown'
@@ -52,9 +53,11 @@ export function HostSecurity({ host, canManage, onChanged }: { host: HostSecurit
               verdict={!host.updates || host.updates.error ? 'unknown' : host.updates.pending_security > 0 || host.updates.reboot_required ? 'bad' : 'good'}
             />
           </dl>
+          <ServerUpdates key={host.node_id} host={host} canManage={canManage} onChanged={onChanged} />
           <Findings findings={host.findings} canManage={canManage} onChanged={onChanged} />
           <Ports host={host} />
           <Logins host={host} />
+          <Keys host={host} />
           <p className="text-xs text-ink-secondary">
             Checked {timeAgo(s.checked_at)}.{(s.notes || []).length > 0 && ` Not everything could be checked: ${s.notes!.join(', ')}.`}
           </p>
@@ -138,6 +141,36 @@ function Ports({ host }: { host: HostSecurityView }) {
             ))}
           </tbody>
         </table>
+      </div>
+    </details>
+  )
+}
+
+function Keys({ host }: { host: HostSecurityView }) {
+  const s = host.snapshot
+  if (!s?.ssh_keys_read) return null
+  const keys = s.ssh_keys || []
+  return (
+    <details className="rounded-[16px] border border-hairline px-3.5">
+      <summary className="flex items-center text-sm font-medium">SSH keys that can log in ({keys.length})</summary>
+      <div className="space-y-2 pb-3.5">
+        <p className="text-sm text-ink-secondary">
+          Each key opens its account without a password. Remove one you do not recognise from <code className="font-mono text-xs">~/.ssh/authorized_keys</code> of that account. Nodos warns when a key is added.
+        </p>
+        {keys.length > 0 && (
+          <ul className="divide-y divide-hairline">
+            {keys.map((k) => (
+              <li key={`${k.user} ${k.fingerprint}`} className="py-2 text-sm">
+                <p className="break-words">
+                  <span className="font-semibold">{k.user}</span>
+                  {k.comment && <span>, {k.comment}</span>}
+                  <span className="text-ink-secondary">, {k.type}</span>
+                </p>
+                <p className="break-all font-mono text-xs text-ink-secondary">{k.fingerprint}</p>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     </details>
   )

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { BellOff, Download, Plus, Trash2 } from 'lucide-react'
-import { AlertRule, AuditLog, Incident, MaintenanceWindow, VPSNode } from '../types'
-import { apiFetch, timeAgo } from '../lib/api'
+import { AlertRule, AuditLog, Incident, IncidentTrend, MaintenanceWindow, VPSNode } from '../types'
+import { apiFetch, formatDuration, timeAgo } from '../lib/api'
 import { navigate } from '../lib/route'
-import { StatusBadge } from '../components/Charts'
+import { IncidentBars, StatusBadge } from '../components/Charts'
 import { ConfirmModal } from '../components/ConfirmModal'
 import { btnDanger, btnPrimary, btnSecondary, cardCls, Field, inputCls, Modal, Notice, PageHeader, Segmented, SeverityPill, Spinner, Steps } from '../components/ui'
 
@@ -15,6 +15,7 @@ interface AlertsAuditPageProps {
 
 const TABS = [
   { value: 'rules', label: 'Incidents and rules' },
+  { value: 'trends', label: 'Trends' },
   { value: 'maintenance', label: 'Mute alerts' },
   { value: 'audit', label: 'Audit log' },
 ] as const
@@ -54,6 +55,7 @@ export function AlertsAuditPage({ tab: rawTab, nodes, canManage }: AlertsAuditPa
       <PageHeader title="Alerts">What went wrong, what Nodos warns about, and who did what.</PageHeader>
       <Segmented<Tab> label="Alerts view" options={TABS} value={tab} onChange={(t) => navigate('alerts', '', t)} />
       {tab === 'rules' && <Rules nodes={nodes} canManage={canManage} />}
+      {tab === 'trends' && <Trends />}
       {tab === 'maintenance' && <Mute nodes={nodes} canManage={canManage} />}
       {tab === 'audit' && <Audit />}
     </div>
@@ -358,6 +360,101 @@ function AddRule({ metrics, nodes, onClose, onAdded }: { metrics: string[]; node
         </div>
       </form>
     </Modal>
+  )
+}
+
+const PERIODS = [
+  { value: '7', label: '7 days' },
+  { value: '30', label: '30 days' },
+] as const
+
+function minutesText(m: number): string {
+  if (m < 1) return 'less than a minute'
+  return m < 60 ? `${m}m` : formatDuration(m * 60000)
+}
+
+/** How often things went wrong, and which problems keep coming back. */
+function Trends() {
+  const [days, setDays] = useState<'7' | '30'>('7')
+  const [data, setData] = useState<IncidentTrend | null>(null)
+  const [error, setError] = useState('')
+  const [retry, setRetry] = useState(0)
+
+  useEffect(() => {
+    let active = true
+    setError('')
+    apiFetch<IncidentTrend>(`/api/v1/incidents/trend?days=${days}`)
+      .then((d) => active && setData(d))
+      .catch((err) => active && setError(err.message))
+    return () => {
+      active = false
+    }
+  }, [days, retry])
+
+  const period = data && data.days.length === 7 ? '7 days' : '30 days'
+  const diff = data ? data.total - data.previous : 0
+  const change = diff === 0 ? 'the same as' : `${Math.abs(diff)} ${diff > 0 ? 'more' : 'fewer'} than`
+  return (
+    <div className="space-y-4">
+      <Segmented label="Period" options={PERIODS} value={days} onChange={setDays} />
+      {error && (
+        <Notice
+          tone="error"
+          action={
+            <button onClick={() => setRetry((n) => n + 1)} className={btnSecondary}>
+              Try again
+            </button>
+          }
+        >
+          {error}
+        </Notice>
+      )}
+      {!data && !error && (
+        <p role="status" className="flex items-center gap-2 text-sm text-ink-secondary">
+          <Spinner /> Loading
+        </p>
+      )}
+      {data && (
+        <>
+          <section className={cardCls} aria-labelledby="trend-h">
+            <h2 id="trend-h" className="text-lg font-medium">
+              {data.total} {data.total === 1 ? 'incident' : 'incidents'} in {period}
+            </h2>
+            <p className="mb-4 text-sm text-ink-secondary">
+              That is {change} the {period} before ({data.previous}).
+            </p>
+            <IncidentBars days={data.days} />
+          </section>
+          <section className={cardCls} aria-labelledby="repeat-h">
+            <h2 id="repeat-h" className="text-lg font-medium">
+              What comes back most
+            </h2>
+            <p className="text-sm text-ink-secondary">
+              {data.top.length === 0 ? 'Nothing went wrong in this period.' : 'For a problem that keeps coming back, fix the cause or give its rule a limit that fits the server.'}
+            </p>
+            <ul className="mt-1 divide-y divide-hairline">
+              {data.top.map((t) => (
+                <li key={`${t.rule_id} ${t.target_name}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-3">
+                  <div className="min-w-0 flex-1 basis-60">
+                    <p className="flex flex-wrap items-center gap-2">
+                      <SeverityPill severity={t.severity} />
+                      <span className="min-w-0 break-words text-sm font-semibold">{t.rule_name}</span>
+                    </p>
+                    <p className="mt-0.5 break-words text-sm text-ink-secondary">
+                      {t.target_name}, {t.open ? 'still open' : `last ${timeAgo(t.last_at)}`}
+                    </p>
+                  </div>
+                  <p className="text-sm">
+                    <span className="font-semibold tabular-nums">{t.count}x</span>
+                    <span className="text-ink-secondary">, {minutesText(t.minutes)} in total</span>
+                  </p>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </>
+      )}
+    </div>
   )
 }
 

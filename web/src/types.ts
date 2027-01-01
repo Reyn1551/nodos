@@ -132,6 +132,8 @@ export interface HostSecurity {
   failed_logins_24h: number
   failed_sources?: SSHSource[]
   accepted_logins?: SSHSource[]
+  ssh_keys_read?: boolean
+  ssh_keys?: { user: string; type: string; fingerprint: string; comment?: string }[]
   extra_root_users?: string[]
   empty_password_users?: string[]
   notes?: string[]
@@ -204,9 +206,24 @@ export interface UpdateStatus {
   manager: string
   pending_total: number
   pending_security: number
+  security_packages?: string[]
   reboot_required: boolean
   checked_at: string
+  /** When the package lists were last refreshed. An old list misses newer updates. */
+  list_updated_at?: string
   error?: string
+}
+
+export type UpdateScope = 'refresh' | 'security' | 'all'
+
+/** The latest package update that was started from Nodos on a server. */
+export interface OSUpdateJob {
+  state: 'idle' | 'running' | 'done' | 'failed' | 'interrupted'
+  scope?: UpdateScope
+  started_at?: string
+  finished_at?: string
+  exit_code: number
+  log?: string
 }
 
 export interface NodeMetricPoint {
@@ -470,6 +487,13 @@ export interface Incident {
   ack_by?: string
   created_at: string
   resolved_at?: string
+}
+
+export interface IncidentTrend {
+  days: { date: string; critical: number; warning: number }[]
+  top: { rule_id: string; rule_name: string; target_name: string; severity: string; count: number; minutes: number; last_at: string; open: boolean }[]
+  total: number
+  previous: number
 }
 
 export interface MaintenanceWindow {

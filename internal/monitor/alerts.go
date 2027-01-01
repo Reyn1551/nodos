@@ -40,9 +40,14 @@ var MetricTypes = map[string]string{
 
 type alertEvalState struct {
 	breachSince   map[string]time.Time
+	clearSince    map[string]time.Time // when a target became healthy again
 	lastNotified  map[string]time.Time
+	reminders     map[string]int // notifications sent after the first one
 	notifiedTitle map[string]string
 }
+
+// maxReminderGap is the longest pause between two reminders about the same open incident.
+const maxReminderGap = 24 * time.Hour
 
 type forecastEntry struct {
 	at   time.Time
@@ -75,7 +80,9 @@ func NewEvaluator(st *store.Store, h LiveHub, n *Notifier, openTarget func(strin
 		now:        func() time.Time { return time.Now().UTC() },
 		state: alertEvalState{
 			breachSince:   map[string]time.Time{},
+			clearSince:    map[string]time.Time{},
 			lastNotified:  map[string]time.Time{},
+			reminders:     map[string]int{},
 			notifiedTitle: map[string]string{},
 		},
 		forecast: map[string]forecastEntry{},
@@ -455,7 +462,7 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) {
 					if n.Updates.RebootRequired {
 						details += " A reboot is also required."
 					}
-					details += " Run `sudo apt update && sudo apt upgrade` (or dnf upgrade) in a quiet hour, or enable unattended-upgrades."
+					details += " Open Security to see the packages and install them, or turn on automatic security updates."
 					return store.Incident{TargetType: "vps_node", TargetID: n.ID, TargetName: n.Name, Severity: "warning",
 						Title:   fmt.Sprintf("%d security update(s) pending on %s", n.Updates.PendingSecurity, n.Name),
 						Details: details}
@@ -497,6 +504,7 @@ func (e *Evaluator) check(ctx context.Context, rule store.AlertRule, targetID st
 	now := e.now()
 	key := rule.ID + ":" + targetID
 	if breached {
+		delete(e.state.clearSince, key)
 		if e.st.IsInMaintenance(ctx, targetID) || e.st.IsInMaintenance(ctx, strings.SplitN(targetID, ":", 2)[0]) {
 			return
 		}
@@ -517,14 +525,24 @@ func (e *Evaluator) check(ctx context.Context, rule store.AlertRule, targetID st
 		}
 		if created || e.state.cooldownReady(key, rule.CooldownSec, now) {
 			e.hub.BroadcastLive("incident_opened", saved)
-			e.notifyRule(ctx, rule, Message{Severity: saved.Severity, Title: saved.Title, Body: saved.Details, IncidentID: saved.ID, Target: saved.TargetName})
+			title := saved.Title
+			if _, reminded := e.state.lastNotified[key]; reminded && !created {
+				title = fmt.Sprintf("Still open after %s: %s", humanSpan(now.Sub(saved.CreatedAt)), title)
+				e.state.reminders[key]++
+			}
+			e.notifyRule(ctx, rule, Message{Severity: saved.Severity, Title: title, Body: saved.Details, IncidentID: saved.ID, Target: saved.TargetName})
 			e.state.lastNotified[key] = now
 			e.state.notifiedTitle[key] = saved.Title
 		}
 		return
 	}
 	delete(e.state.breachSince, key)
-	if healthy {
+	if !healthy {
+		delete(e.state.clearSince, key)
+		return
+	}
+	// Recovery has to last as long as the problem had to, or a value around the limit opens and closes all day.
+	if e.state.recovered(key, rule.DurationSec, now) {
 		e.resolve(ctx, rule, targetID)
 	}
 }
@@ -537,6 +555,7 @@ func (e *Evaluator) resolve(ctx context.Context, rule store.AlertRule, targetID 
 		delete(e.state.notifiedTitle, key)
 	}
 	delete(e.state.lastNotified, key)
+	delete(e.state.reminders, key)
 }
 
 // resolveVanished closes incidents whose target no longer exists (deleted node, removed container, ...).
@@ -555,7 +574,9 @@ func (e *Evaluator) resolveVanished(ctx context.Context, rules []store.AlertRule
 				key := rule.ID + ":" + tid
 				_ = e.st.ResolveIncidentsByRuleTarget(ctx, rule.ID, tid)
 				delete(e.state.breachSince, key)
+				delete(e.state.clearSince, key)
 				delete(e.state.lastNotified, key)
+				delete(e.state.reminders, key)
 				delete(e.state.notifiedTitle, key)
 			}
 		}
@@ -717,13 +738,48 @@ func (s *alertEvalState) shouldFire(key string, durationSec int, now time.Time) 
 	return now.Sub(first) >= time.Duration(durationSec)*time.Second
 }
 
-func (s *alertEvalState) cooldownReady(key string, cooldownSec int, now time.Time) bool {
-	if cooldownSec <= 0 {
-		cooldownSec = 300
+// recovered reports whether a target has been healthy for durationSec.
+func (s *alertEvalState) recovered(key string, durationSec int, now time.Time) bool {
+	since, ok := s.clearSince[key]
+	if !ok {
+		s.clearSince[key] = now
+		since = now
 	}
+	return now.Sub(since) >= time.Duration(durationSec)*time.Second
+}
+
+// cooldownReady reports whether a reminder is due. The pause doubles with each reminder up to a day, so an
+// outage that lasts for days does not bury other messages.
+func (s *alertEvalState) cooldownReady(key string, cooldownSec int, now time.Time) bool {
 	last, ok := s.lastNotified[key]
 	if !ok {
 		return true
 	}
-	return now.Sub(last) >= time.Duration(cooldownSec)*time.Second
+	return now.Sub(last) >= reminderGap(cooldownSec, s.reminders[key])
+}
+
+func reminderGap(cooldownSec, sent int) time.Duration {
+	if cooldownSec <= 0 {
+		cooldownSec = 300
+	}
+	gap := time.Duration(cooldownSec) * time.Second
+	for range sent {
+		if gap >= maxReminderGap {
+			break
+		}
+		gap = min(gap*2, maxReminderGap)
+	}
+	return gap
+}
+
+func humanSpan(d time.Duration) string {
+	switch {
+	case d < 2*time.Minute:
+		return "1 minute"
+	case d < 2*time.Hour:
+		return fmt.Sprintf("%d minutes", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%d hours", int(d.Hours()))
+	}
+	return fmt.Sprintf("%d days", int(d.Hours()/24))
 }

@@ -50,6 +50,80 @@ func TestHostSecurityChangesBecomeEvents(t *testing.T) {
 	}
 }
 
+func TestNewSSHKeyRaisesOneEvent(t *testing.T) {
+	_, st, srv, _ := setupTestServerFull(t)
+	ctx := t.Context()
+	raw, _, _ := st.CreateBootstrapToken(ctx, "web-1", "owner")
+	node, _, err := st.ConsumeBootstrapTokenAndEnroll(ctx, raw, "h", "web-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := func(user, fp string) protocol.SSHKey {
+		return protocol.SSHKey{User: user, Type: "ssh-ed25519", Fingerprint: fp, Comment: "a\nb"}
+	}
+	count := func() (n int) {
+		events, _ := st.ListSecurityEvents(ctx, time.Now().Add(-time.Hour), 50)
+		for _, e := range events {
+			if e.Kind == "ssh_key_added" {
+				n++
+			}
+		}
+		return n
+	}
+	send := func(read bool, keys ...protocol.SSHKey) {
+		srv.processHostSecurity(ctx, node.ID, protocol.HostSecurity{SSHKeysRead: read, SSHKeys: keys})
+	}
+	send(false) // an old agent reports no keys
+	send(true, key("root", "A"))
+	if count() != 0 {
+		t.Fatal("keys that were there before the first full list are not new")
+	}
+	send(true, key("root", "A"), key("root", "B"), key("root", "B"))
+	send(true, key("root", "A"), key("root", "B"))
+	if count() != 1 {
+		t.Fatalf("one added key, %d events", count())
+	}
+	send(false)
+	send(true, key("root", "A"), key("root", "B"), key("dev", "A"))
+	if count() != 1 {
+		t.Fatal("a list after a failed read has nothing to compare with")
+	}
+	send(true, key("root", "A"), key("root", "B"), key("dev", "A"), key("dev", "C"))
+	if count() != 2 {
+		t.Fatalf("%d events", count())
+	}
+}
+
+func TestOSUpdateCommandNeedsAdminAndKnownScope(t *testing.T) {
+	h, st, _, tm := setupTestServerFull(t)
+	admin, operator, viewer := mintSession(t, st, tm, "u-ad", "admin"), mintSession(t, st, tm, "u-op", "operator"), mintSession(t, st, tm, "u-vi", "viewer")
+	send := func(tok, action, scope string) int {
+		return doReq(t, h, http.MethodPost, "/api/v1/nodes/n1/command", tok, nil, map[string]any{"action": action, "args": map[string]string{"scope": scope}}).Code
+	}
+	for name, c := range map[string]struct {
+		tok, action, scope string
+		want               int
+	}{
+		"viewer":           {viewer, "os_update_start", "security", http.StatusForbidden},
+		"operator":         {operator, "os_update_start", "security", http.StatusForbidden},
+		"unknown scope":    {admin, "os_update_start", "all; reboot", http.StatusBadRequest},
+		"no scope":         {admin, "os_update_start", "", http.StatusBadRequest},
+		"admin, offline":   {admin, "os_update_start", "security", http.StatusServiceUnavailable},
+		"operator, status": {operator, "os_update_status", "", http.StatusServiceUnavailable},
+	} {
+		if got := send(c.tok, c.action, c.scope); got != c.want {
+			t.Errorf("%s: got %d, want %d", name, got, c.want)
+		}
+	}
+	// Writing a compose file is root access too.
+	if rr := doReq(t, h, http.MethodPut, "/api/v1/docker/n1/compose", operator, nil, map[string]any{"path": "/srv/a/docker-compose.yml", "content": "x"}); rr.Code != http.StatusForbidden {
+		t.Errorf("operator wrote a compose file: %d", rr.Code)
+	}
+	if rr := doReq(t, h, http.MethodGet, "/api/v1/incidents/trend?days=30", viewer, nil, nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"top":[]`) {
+		t.Errorf("trend: %d %s", rr.Code, rr.Body)
+	}
+}
+
 func TestSecurityOverviewAndAcceptedRisk(t *testing.T) {
 	h, st, srv, tm := setupTestServerFull(t)
 	ctx := t.Context()

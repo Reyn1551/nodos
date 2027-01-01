@@ -387,7 +387,7 @@ function Processes({ items, onStop }: { items: ProcessInfo[]; onStop: (p: Proces
               </p>
             </div>
             <span className="font-mono text-sm">
-              {p.mem_mb.toFixed(0)} MB, {p.cpu_pct.toFixed(1)}%
+              {p.mem_mb.toFixed(0)} MB, CPU {p.cpu_pct.toFixed(1)}%
             </span>
             <button onClick={() => onStop(p)} aria-label={`Stop process ${p.pid}, ${p.name}`} className={btnDanger}>
               <PowerOff className="h-4 w-4" aria-hidden="true" /> Stop
