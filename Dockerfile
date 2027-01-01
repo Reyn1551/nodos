@@ -1,4 +1,4 @@
-FROM node:24-alpine AS web-builder
+FROM node:26-alpine AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 # No package in the lock file needs its install script, and that is where npm malware usually runs.
