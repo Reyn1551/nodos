@@ -1,7 +1,8 @@
-FROM node:22-alpine AS web-builder
+FROM node:24-alpine AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci
+# No package in the lock file needs its install script, and that is where npm malware usually runs.
+RUN npm ci --ignore-scripts
 COPY web/ ./
 RUN npm run build
 
@@ -20,7 +21,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/nodos-s
     && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/nodos-agent-linux-amd64 ./cmd/nodos-agent \
     && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /out/nodos-agent-linux-arm64 ./cmd/nodos-agent
 
-FROM alpine:3.21 AS agent
+FROM alpine:3.25 AS agent
 RUN apk add --no-cache ca-certificates tzdata docker-cli docker-cli-compose git \
     && mkdir -p /var/lib/nodos /var/backups/nodos \
     && chmod 0750 /var/lib/nodos /var/backups/nodos
@@ -29,7 +30,7 @@ ENV GOMEMLIMIT=12MiB GOGC=50
 VOLUME ["/var/lib/nodos", "/var/backups/nodos"]
 ENTRYPOINT ["/usr/local/bin/nodos-agent"]
 
-FROM alpine:3.21 AS server
+FROM alpine:3.25 AS server
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -g 10001 -S nodos \
     && adduser -u 10001 -S -G nodos -H -D nodos \

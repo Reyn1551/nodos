@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A dependency can get a known hole without any change here.
+  schedule:
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
@@ -12,21 +15,25 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
+      # Actions are pinned by commit: a tag can be moved to other code. Dependabot keeps them current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: Build web UI
         working-directory: web
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run build
+          npm audit --audit-level=high
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -42,6 +49,9 @@ jobs:
 
       - name: go test
         run: go test -race -count=1 ./...
+
+      - name: Known vulnerabilities in the code paths used
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Build binaries
         run: |
